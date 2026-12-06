@@ -22,7 +22,7 @@ const TTL = {
 // Aset yang di-pre-cache saat install
 const PRECACHE_ASSETS = [
   '/',
-  '/logo_gents/iconaplikasi%20dan%20favicon.png',
+  '/favicon.png',
 ];
 
 // ============================================================

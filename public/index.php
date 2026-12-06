@@ -14039,20 +14039,14 @@ function renderProfileFeedCard($fItem, $currentUser) {
             <?php endif; ?>
           </a>
 
-          <!-- Minimalist Links Bar (Sesuai Foto: Tentang Kami, Redaksi, Pedoman Media Siber, Karir, Disclaimer, Kebijakan Privasi) -->
+          <!-- Minimalist Links Bar -->
           <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs sm:text-[13px] text-zinc-700 dark:text-zinc-300 font-medium">
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Tentang Kami</a>
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Pedoman Media Siber</a>
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Kebijakan Privasi</a>
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Ketentuan Layanan</a>
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Karir</a>
-            <a href="https://docs.google.com/document/d/1vwvsJjUJ0zj2Rqn2FzFoacrxZSR5awTUZvVzR_VjcSk/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="hover:text-[#CC0000] transition">Kontak Kami</a>
-            <?php if (empty($isAndroidWebView)): ?>
-              <a href="/downloads/gents-app.apk" download="Gents-App.apk" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#CC0000] hover:bg-red-700 text-white font-bold transition shadow-2xs">
-                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V3"/></svg>
-                <span>Install Aplikasi (APK)</span>
-              </a>
-            <?php endif; ?>
+            <a href="#/tentang-kami" class="hover:text-[#CC0000] transition">Tentang Kami</a>
+            <a href="#/pedoman-media-siber" class="hover:text-[#CC0000] transition">Pedoman Media Siber</a>
+            <a href="#/kebijakan-privasi" class="hover:text-[#CC0000] transition">Kebijakan Privasi</a>
+            <a href="#/aturan-layanan" class="hover:text-[#CC0000] transition">Ketentuan Layanan</a>
+            <a href="#/karir" class="hover:text-[#CC0000] transition">Karir</a>
+            <a href="#/hubungi-kami" class="hover:text-[#CC0000] transition">Kontak Kami</a>
           </div>
         </div>
 
