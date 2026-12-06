@@ -131,19 +131,9 @@ export default function App() {
         const saved = typeof window !== 'undefined' ? localStorage.getItem('studio_user') : null;
         return saved ? 'cms' : 'loginStudio';
       }
-      if (hash.startsWith('#/feeds/')) {
-        return 'feedDetail';
-      }
       if (hash.startsWith('#/feeds')) {
-        return 'feeds';
-      }
-      // Khusus akses awal dari HP / mobile otomatis langsung mengarah ke Feeds
-      if (typeof window !== 'undefined') {
-        const isMobile = window.innerWidth < 1024 || /Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-        if ((!hash || hash === '#/' || hash === '#/home') && isMobile) {
-          window.location.hash = '#/feeds';
-          return 'feeds';
-        }
+        if (typeof window !== 'undefined') window.location.hash = '#/';
+        return 'home';
       }
     } catch (e) {}
     return 'home';
