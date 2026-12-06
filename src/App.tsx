@@ -629,22 +629,27 @@ export default function App() {
   const fetchArticles = async (forceRefresh = false) => {
     setLoading(true);
     try {
+      const GENTS_API = 'https://gents.my.id/api/articles_all.php';
       if (forceRefresh) {
-        // Hapus cache agar fetch ulang dari server
-        await invalidateCache(['/api/news']);
+        await invalidateCache([GENTS_API]);
       }
-      // Gunakan local device cache (IndexedDB) — instant jika ada cache
-      const data = await fetchWithCache<any>('/api/news', CACHE_TTL.articles);
-      if (data && data.success && Array.isArray(data.data) && data.data.length > 0) {
-        // Filter published articles for public readers (case-insensitive)
-        const publishedOnly = data.data.filter((a: any) =>
+      const data = await fetchWithCache<any>(GENTS_API, CACHE_TTL.articles);
+      const rawList = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.data)
+        ? data.data
+        : Array.isArray(data?.articles)
+        ? data.articles
+        : [];
+      if (rawList.length > 0) {
+        const publishedOnly = rawList.filter((a: any) =>
           !a.status ||
           ['publish', 'published', 'active'].includes(String(a.status).toLowerCase())
         );
-        const finalArticles = publishedOnly.length > 0 ? publishedOnly : data.data;
+        const finalArticles = publishedOnly.length > 0 ? publishedOnly : rawList;
         setArticles(finalArticles);
-        setTrendingTopics(data.trendingTopics || []);
-        setLiveSchedule(data.liveSchedule || []);
+        setTrendingTopics(data?.trendingTopics || []);
+        setLiveSchedule(data?.liveSchedule || []);
         if (finalArticles.length > 0 && !storyArticle) {
           setStoryArticle(finalArticles[0]);
           setStoryCreditText(finalArticles[0].imageCredit || 'Unsplash');
