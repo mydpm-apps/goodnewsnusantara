@@ -3277,71 +3277,32 @@ export default function App() {
       {/* ============================================================== */}
       {/* 7. CLEAN & MODERN GOOD NEWS NUSANTARA FOOTER */}
       {/* ============================================================== */}
-      <footer className="bg-zinc-950 text-zinc-400 text-xs border-t border-zinc-800/80 mt-16 pt-12 pb-8">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-10">
-          
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-12 items-start">
-            
-            {/* Left Column (5 cols): Logo & Brand Statement */}
-            <div className="md:col-span-5 space-y-3.5">
-              <div className="flex items-center gap-3">
-                <GnfiLogo isDarkMode={true} className="h-9 w-auto" />
-                <span className="font-extrabold text-white text-base tracking-tight font-display">
-                  GOOD NEWS NUSANTARA
-                </span>
-              </div>
-              <p className="text-zinc-400 text-xs leading-relaxed max-w-sm">
-                Portal berita positif & kabar baik seputar Indonesia. Membangun optimisme, kebanggaan, dan wawasan nusantara secara independen.
-              </p>
+      <footer className="bg-white dark:bg-zinc-950 border-t border-zinc-200 dark:border-zinc-800 mt-16 py-8 transition-colors">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          {/* Left: Logo + Minimalist Links Bar */}
+          <div className="space-y-4">
+            <button
+              onClick={() => { setActiveTab('home'); setSelectedCategory('SEMUA'); window.location.hash = '#/'; window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+              className="inline-flex items-center gap-2 cursor-pointer"
+            >
+              <GnfiLogo isDarkMode={isDarkMode} className="h-8 w-auto" />
+            </button>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs sm:text-[13px] text-zinc-700 dark:text-zinc-300 font-medium">
+              <button onClick={() => { setStaticPageType('about'); setActiveTab('static'); window.location.hash = '#/tentang-kami'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Tentang Kami</button>
+              <button onClick={() => { setStaticPageType('guidelines-media'); setActiveTab('static'); window.location.hash = '#/pedoman-media-siber'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Pedoman Media Siber</button>
+              <button onClick={() => { setStaticPageType('privacy'); setActiveTab('static'); window.location.hash = '#/kebijakan-privasi'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Kebijakan Privasi</button>
+              <button onClick={() => { setStaticPageType('terms'); setActiveTab('static'); window.location.hash = '#/aturan-layanan'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Ketentuan Layanan</button>
+              <button onClick={() => { setStaticPageType('careers'); setActiveTab('static'); window.location.hash = '#/karir'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Karir</button>
+              <button onClick={() => { setStaticPageType('contact'); setActiveTab('static'); window.location.hash = '#/hubungi-kami'; window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-[#CC0000] transition cursor-pointer">Kontak Kami</button>
             </div>
-
-            {/* Right Columns (7 cols split into 3 clean groups) */}
-            <div className="md:col-span-7 grid grid-cols-2 sm:grid-cols-3 gap-6 sm:gap-8">
-              
-              {/* Group 1: Kategori Berita */}
-              <div className="space-y-2.5">
-                <h4 className="text-white font-bold text-xs uppercase tracking-wider">Kategori</h4>
-                <ul className="space-y-1.5 text-xs text-zinc-400">
-                  <li><button onClick={() => { setSelectedCategory('Ekonomi'); setActiveTab('home'); }} className="hover:text-white transition-colors cursor-pointer">Ekonomi & Bisnis</button></li>
-                  <li><button onClick={() => { setSelectedCategory('Saintek'); setActiveTab('home'); }} className="hover:text-white transition-colors cursor-pointer">Saintek & Teknologi</button></li>
-                  <li><button onClick={() => { setSelectedCategory('Politik'); setActiveTab('home'); }} className="hover:text-white transition-colors cursor-pointer">Politik & Kebijakan</button></li>
-                  <li><button onClick={() => { setSelectedCategory('Sosial'); setActiveTab('home'); }} className="hover:text-white transition-colors cursor-pointer">Sosial & Budaya</button></li>
-                  <li><button onClick={() => { setSelectedCategory('Lifestyle'); setActiveTab('home'); }} className="hover:text-white transition-colors cursor-pointer">Lifestyle & Olahraga</button></li>
-                </ul>
-              </div>
-
-              {/* Group 2: Layanan & Fitur */}
-              <div className="space-y-2.5">
-                <h4 className="text-white font-bold text-xs uppercase tracking-wider">Layanan</h4>
-                <ul className="space-y-1.5 text-xs text-zinc-400">
-                  <li><button onClick={() => setActiveTab('story')} className="hover:text-white transition-colors cursor-pointer">Story 9:16 Creator</button></li>
-                  <li><button onClick={() => { if (studioUser) setActiveTab('cms'); else setActiveTab('loginStudio'); }} className="hover:text-white transition-colors cursor-pointer">Studio Redaksi</button></li>
-                  <li><button onClick={() => { setStaticPageType('guidelines-media'); setActiveTab('static'); window.location.hash = '#/pedoman-media-siber'; }} className="hover:text-white transition-colors cursor-pointer">Pedoman Media Siber</button></li>
-                  <li><button onClick={() => { setStaticPageType('about'); setActiveTab('static'); window.location.hash = '#/tentang-kami'; }} className="hover:text-white transition-colors cursor-pointer">Tentang Kami</button></li>
-                </ul>
-              </div>
-
-              {/* Group 3: Informasi & Kontak */}
-              <div className="space-y-2.5">
-                <h4 className="text-white font-bold text-xs uppercase tracking-wider">Informasi</h4>
-                <ul className="space-y-1.5 text-xs text-zinc-400">
-                  <li><button onClick={() => { setStaticPageType('privacy'); setActiveTab('static'); window.location.hash = '#/kebijakan-privasi'; }} className="hover:text-white transition-colors cursor-pointer">Kebijakan Privasi</button></li>
-                  <li><button onClick={() => { setStaticPageType('terms'); setActiveTab('static'); window.location.hash = '#/aturan-layanan'; }} className="hover:text-white transition-colors cursor-pointer">Ketentuan Layanan</button></li>
-                  <li><button onClick={() => { setStaticPageType('contact'); setActiveTab('static'); window.location.hash = '#/hubungi-kami'; }} className="hover:text-white transition-colors cursor-pointer">Hubungi Kami & Iklan</button></li>
-                  <li><button onClick={() => { setStaticPageType('guidelines-user'); setActiveTab('static'); window.location.hash = '#/panduan-pengguna'; }} className="hover:text-white transition-colors cursor-pointer">Panduan Pengguna</button></li>
-                </ul>
-              </div>
-
-            </div>
-
           </div>
 
-          {/* Bottom Bar */}
-          <div className="pt-6 border-t border-zinc-800/60 flex flex-col sm:flex-row items-center justify-between gap-3 text-zinc-500 text-[11px]">
-            <p>© {new Date().getFullYear()} GOOD NEWS NUSANTARA (GNN). Hak Cipta Dilindungi Undang-Undang.</p>
-            <p className="font-semibold text-zinc-400">Jadi Tahu Indonesia</p>
+          {/* Right: Copyright */}
+          <div className="flex flex-col sm:flex-row lg:flex-col sm:items-center lg:items-end justify-between gap-3">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Hak Cipta © {new Date().getFullYear()} - Good News Nusantara
+            </p>
           </div>
-
         </div>
       </footer>
 
