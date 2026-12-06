@@ -629,7 +629,7 @@ export default function App() {
   const fetchArticles = async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const GENTS_API = 'https://gents.my.id/api/articles_all.php';
+      const GENTS_API = '/api/news';
       if (forceRefresh) {
         await invalidateCache([GENTS_API]);
       }
