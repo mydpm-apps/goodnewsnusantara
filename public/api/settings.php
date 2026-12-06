@@ -1,5 +1,7 @@
 <?php
 require_once __DIR__ . '/config.php';
+@ini_set('memory_limit', '512M');
+@set_time_limit(300);
 
 try {
     $db = getDBConnection();
@@ -8,131 +10,32 @@ try {
     $format = strtolower($_GET['format'] ?? 'json');
 
     if ($method === 'GET' || $action === 'backup') {
-        // 1. Fetch Articles with Comments
-        $stmtArt = $db->query("SELECT * FROM articles ORDER BY created_at DESC");
-        $articles = $stmtArt->fetchAll();
-        foreach ($articles as &$a) {
-            $cmtStmt = $db->prepare("SELECT id, user, text, time FROM comments WHERE article_id = ? ORDER BY created_at DESC");
-            $cmtStmt->execute([$a['id']]);
-            $a['comments'] = $cmtStmt->fetchAll();
-            $a['bullets'] = json_decode($a['bullets'] ?: '[]', true);
-            $a['breaking'] = (bool)$a['breaking'];
-            $a['featured'] = (bool)$a['featured'];
-            $a['likes'] = intval($a['likes']);
-            $a['views'] = intval($a['views']);
-        }
-
-        // 2. Fetch Users
-        $stmtUsr = $db->query("SELECT id, username, email, name, role, avatar, status, created_at FROM users ORDER BY created_at DESC");
-        $users = $stmtUsr->fetchAll();
-
-        // 3. Fetch Gallery
-        $stmtGal = $db->query("SELECT * FROM gallery ORDER BY created_at DESC");
-        $gallery = $stmtGal->fetchAll();
-
-        // 4. Fetch Videos
-        $stmtVid = $db->query("SELECT * FROM videos ORDER BY created_at DESC");
-        $videos = $stmtVid->fetchAll();
+        // Ambil seluruh daftar tabel yang ada di database secara dinamis
+        $allTables = $db->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
 
         // SQL Format Dump (Directly importable into phpMyAdmin / MySQL)
         if ($format === 'sql') {
             header('Content-Type: application/sql; charset=UTF-8');
             header('Content-Disposition: attachment; filename="gnn_mysql_backup_' . date('Y-m-d_His') . '.sql"');
 
-            echo "-- Good News Nusantara Database MySQL Backup\n";
+            echo "-- Good News Nusantara Full Database MySQL Backup\n";
             echo "-- Exported At: " . date('Y-m-d H:i:s') . "\n\n";
             echo "SET FOREIGN_KEY_CHECKS=0;\n\n";
 
-            // Dump Users
-            if (!empty($users)) {
-                echo "-- Table: users\n";
-                foreach ($users as $u) {
-                    $uId = $db->quote($u['id']);
-                    $uUser = $db->quote($u['username']);
-                    $uEmail = $db->quote($u['email']);
-                    $uName = $db->quote($u['name']);
-                    $uRole = $db->quote($u['role']);
-                    $uPass = $db->quote($u['password'] ?? 'a@3etbwsye3');
-                    $uAvatar = $db->quote($u['avatar'] ?? '');
-                    $uStatus = $db->quote($u['status'] ?? 'active');
-                    echo "INSERT INTO `users` (`id`, `username`, `email`, `name`, `role`, `password`, `avatar`, `status`) VALUES ($uId, $uUser, $uEmail, $uName, $uRole, $uPass, $uAvatar, $uStatus) ON DUPLICATE KEY UPDATE name=VALUES(name), role=VALUES(role), password=VALUES(password);\n";
-                }
-                echo "\n";
-            }
+            foreach ($allTables as $tbl) {
+                $rows = $db->query("SELECT * FROM `$tbl`")->fetchAll(PDO::FETCH_ASSOC);
+                if (empty($rows)) continue;
 
-            // Dump Articles & Comments
-            if (!empty($articles)) {
-                echo "-- Table: articles\n";
-                foreach ($articles as $a) {
-                    $aId = $db->quote($a['id']);
-                    $aCat = $db->quote($a['category'] ?? 'KABAR BAIK');
-                    $aSubCat = $db->quote($a['sub_category'] ?? '');
-                    $aTitle = $db->quote($a['title']);
-                    $aContent = $db->quote($a['content']);
-                    $aImage = $db->quote($a['image']);
-                    $aCaption = $db->quote($a['caption'] ?? '');
-                    $aBreaking = !empty($a['breaking']) ? 1 : 0;
-                    $aFeatured = !empty($a['featured']) ? 1 : 0;
-                    $aRank = intval($a['popular_rank'] ?? 0);
-                    $aBullets = $db->quote(json_encode($a['bullets'] ?? []));
-                    $aDate = $db->quote($a['date'] ?? date('d M Y'));
-                    $aTimeAgo = $db->quote($a['time_ago'] ?? 'Baru saja');
-                    $aAuthor = $db->quote($a['author'] ?? 'Redaksi GNN');
-                    $aAuthorEmail = $db->quote($a['author_email'] ?? '');
-                    $aEditor = $db->quote($a['editor'] ?? 'Tim Redaksi GNN');
-                    $aLocation = $db->quote($a['location'] ?? 'Jakarta');
-                    $aLikes = intval($a['likes'] ?? 0);
-                    $aViews = intval($a['views'] ?? 0);
-                    $aStatus = $db->quote($a['status'] ?? 'publish');
-
-                    echo "INSERT INTO `articles` (`id`, `category`, `sub_category`, `title`, `content`, `image`, `caption`, `breaking`, `featured`, `popular_rank`, `bullets`, `date`, `time_ago`, `author`, `author_email`, `editor`, `location`, `likes`, `views`, `status`) VALUES ($aId, $aCat, $aSubCat, $aTitle, $aContent, $aImage, $aCaption, $aBreaking, $aFeatured, $aRank, $aBullets, $aDate, $aTimeAgo, $aAuthor, $aAuthorEmail, $aEditor, $aLocation, $aLikes, $aViews, $aStatus) ON DUPLICATE KEY UPDATE title=VALUES(title), content=VALUES(content), image=VALUES(image);\n";
-
-                    if (!empty($a['comments'])) {
-                        foreach ($a['comments'] as $c) {
-                            $cId = $db->quote($c['id']);
-                            $cUser = $db->quote($c['user']);
-                            $cText = $db->quote($c['text']);
-                            $cTime = $db->quote($c['time'] ?? 'Baru saja');
-                            echo "INSERT IGNORE INTO `comments` (`id`, `article_id`, `user`, `text`, `time`) VALUES ($cId, $aId, $cUser, $cText, $cTime);\n";
-                        }
+                echo "-- Table: `$tbl` (" . count($rows) . " rows)\n";
+                $cols = array_keys($rows[0]);
+                $colList = implode('`, `', $cols);
+                foreach ($rows as $row) {
+                    $vals = [];
+                    foreach ($cols as $c) {
+                        $val = $row[$c];
+                        $vals[] = ($val === null) ? 'NULL' : $db->quote((string)$val);
                     }
-                }
-                echo "\n";
-            }
-
-            // Dump Gallery
-            if (!empty($gallery)) {
-                echo "-- Table: gallery\n";
-                foreach ($gallery as $g) {
-                    $gId = $db->quote($g['id']);
-                    $gTitle = $db->quote($g['title']);
-                    $gImg = $db->quote($g['image_url']);
-                    $gSize = intval($g['file_size_kb'] ?? 250);
-                    $gCap = $db->quote($g['caption'] ?? '');
-                    $gAuth = $db->quote($g['author'] ?? 'Pengguna');
-                    $gAuthEmail = $db->quote($g['author_email'] ?? '');
-                    $gDate = $db->quote($g['date'] ?? date('d M Y'));
-                    echo "INSERT INTO `gallery` (`id`, `title`, `image_url`, `file_size_kb`, `caption`, `author`, `author_email`, `date`) VALUES ($gId, $gTitle, $gImg, $gSize, $gCap, $gAuth, $gAuthEmail, $gDate) ON DUPLICATE KEY UPDATE title=VALUES(title), image_url=VALUES(image_url);\n";
-                }
-                echo "\n";
-            }
-
-            // Dump Videos
-            if (!empty($videos)) {
-                echo "-- Table: videos\n";
-                foreach ($videos as $v) {
-                    $vId = $db->quote($v['id']);
-                    $vTitle = $db->quote($v['title']);
-                    $vUrl = $db->quote($v['youtube_url']);
-                    $vYtId = $db->quote($v['youtube_id']);
-                    $vDesc = $db->quote($v['description'] ?? '');
-                    $vCat = $db->quote($v['category'] ?? 'EKONOMI');
-                    $vSubCat = $db->quote($v['sub_category'] ?? 'Ekonomi');
-                    $vAuth = $db->quote($v['author'] ?? 'Tim Studio GNN');
-                    $vAuthEmail = $db->quote($v['author_email'] ?? 'admin@gnn.id');
-                    $vDate = $db->quote($v['date'] ?? date('d M Y'));
-                    $vDur = $db->quote($v['duration'] ?? '03:45');
-                    echo "INSERT INTO `videos` (`id`, `title`, `youtube_url`, `youtube_id`, `description`, `category`, `sub_category`, `author`, `author_email`, `date`, `duration`) VALUES ($vId, $vTitle, $vUrl, $vYtId, $vDesc, $vCat, $vSubCat, $vAuth, $vAuthEmail, $vDate, $vDur) ON DUPLICATE KEY UPDATE title=VALUES(title), youtube_url=VALUES(youtube_url);\n";
+                    echo "INSERT IGNORE INTO `$tbl` (`$colList`) VALUES (" . implode(', ', $vals) . ");\n";
                 }
                 echo "\n";
             }
@@ -141,22 +44,44 @@ try {
             exit();
         }
 
-        // Default: JSON Format Backup
+        // Default: JSON Format Backup (Keseluruhan seluruh tabel database)
+        $allData = [];
+        foreach ($allTables as $tbl) {
+            try {
+                $stTbl = $db->query("SELECT * FROM `$tbl`");
+                $allData[$tbl] = $stTbl->fetchAll(PDO::FETCH_ASSOC);
+            } catch (Exception $eTbl) {
+                $allData[$tbl] = [];
+            }
+        }
+
         $backupData = [
-            "appName" => "Good News Nusantara Studio",
+            "appName" => "Good News Nusantara & Gents Studio",
             "exportedAt" => date('c'),
-            "version" => "1.0.0",
-            "data" => [
-                "articles" => $articles,
-                "users" => $users,
-                "gallery" => $gallery,
-                "videos" => $videos
-            ]
+            "version" => "2.1.0",
+            "tablesCount" => count($allTables),
+            "data" => $allData
         ];
+
+        $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+        if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+            $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+        }
+        $jsonOutput = json_encode($backupData, $flags);
+        if ($jsonOutput === false) {
+            http_response_code(500);
+            header('Content-Type: application/json; charset=UTF-8');
+            echo json_encode([
+                "success" => false,
+                "message" => "Gagal meng-encode JSON backup: " . json_last_error_msg()
+            ]);
+            exit();
+        }
 
         header('Content-Type: application/json; charset=UTF-8');
         header('Content-Disposition: attachment; filename="gnn_studio_backup_' . date('Y-m-d_His') . '.json"');
-        echo json_encode($backupData, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        header('Content-Length: ' . strlen($jsonOutput));
+        echo $jsonOutput;
         exit();
     }
 
@@ -289,7 +214,36 @@ try {
             }
         }
 
-        echo json_encode(["success" => true, "message" => "Restore data berhasil diperbarui ke database MySQL."]);
+        // Restore Seluruh Tabel Lainnya Secara Otomatis (Dinamis berdasarkan SHOW TABLES)
+        $db->exec("SET FOREIGN_KEY_CHECKS=0");
+        $allDbTables = $db->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
+        $handledTables = ['articles', 'users', 'gallery', 'videos'];
+        foreach ($allDbTables as $tbl) {
+            if (in_array($tbl, $handledTables, true)) continue;
+            if (!empty($data[$tbl]) && is_array($data[$tbl])) {
+                try {
+                    if ($overwrite) {
+                        $db->exec("DELETE FROM `$tbl`");
+                    }
+                    $tableCols = $db->query("SHOW COLUMNS FROM `$tbl`")->fetchAll(PDO::FETCH_COLUMN);
+                    foreach ($data[$tbl] as $row) {
+                        if (!is_array($row)) continue;
+                        $validCols = array_intersect(array_keys($row), $tableCols);
+                        if (empty($validCols)) continue;
+                        $colNames = implode('`, `', $validCols);
+                        $placeholders = implode(', ', array_fill(0, count($validCols), '?'));
+                        $updates = implode(', ', array_map(fn($c) => "`$c`=VALUES(`$c`)", $validCols));
+                        $sql = "INSERT INTO `$tbl` (`$colNames`) VALUES ($placeholders) ON DUPLICATE KEY UPDATE $updates";
+                        $stmtR = $db->prepare($sql);
+                        $vals = array_map(fn($c) => is_array($row[$c]) ? json_encode($row[$c]) : $row[$c], $validCols);
+                        $stmtR->execute($vals);
+                    }
+                } catch (Exception $eRest) {}
+            }
+        }
+        $db->exec("SET FOREIGN_KEY_CHECKS=1");
+
+        echo json_encode(["success" => true, "message" => "Restore data berhasil diperbarui ke database MySQL (mencakup seluruh tabel secara otomatis)."]);
         exit();
     }
 } catch (\Throwable $e) {

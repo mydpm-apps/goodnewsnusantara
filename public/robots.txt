@@ -1,8 +1,31 @@
 # Robots.txt for Good News Nusantara | Jadi Tahu Indonesia
+# Domain: https://goodnewsnusantara.my.id/ & https://www.goodnewsnusantara.my.id/
+
 User-agent: *
 Allow: /
+Allow: /series/
+Allow: /penulis/
+Allow: /u/
+Allow: /icon/
+Allow: /uploads/
 Disallow: /studio/
 Disallow: /api/
 
-# Sitemaps
+# Explicit search engine bots allowance
+User-agent: Googlebot
+Allow: /
+
+User-agent: Googlebot-Image
+Allow: /
+Allow: /uploads/
+Allow: /icon/
+
+User-agent: Googlebot-News
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+# XML Sitemaps (Canonical Primary)
 Sitemap: https://gnn.web.id/sitemap.xml
+Sitemap: https://goodnewsnusantara.my.id/sitemap.xml

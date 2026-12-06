@@ -9,6 +9,18 @@ if ($action === 'login') {
     $identifier = strtolower(trim($data['identifier'] ?? $data['email'] ?? $data['username'] ?? $_POST['identifier'] ?? $_POST['email'] ?? $_POST['username'] ?? ''));
     $password = trim($data['password'] ?? $_POST['password'] ?? '');
 
+    // Brute Force Lockout Check
+    $lockout = GnnSecurity::checkLoginLockout($identifier, 5, 900);
+    if ($lockout['locked']) {
+        $minutes = ceil($lockout['remaining_seconds'] / 60);
+        http_response_code(429);
+        echo json_encode([
+            "success" => false,
+            "message" => "Terlalu banyak percobaan login gagal. Percobaan ditangguhkan sementara selama {$minutes} menit demi keamanan."
+        ]);
+        exit();
+    }
+
     if (!$identifier || !$password) {
         http_response_code(400);
         echo json_encode(["success" => false, "message" => "Email/Username dan Kata Sandi wajib diisi."]);
@@ -36,10 +48,14 @@ if ($action === 'login') {
     }
 
     if (!$passValid || !$user) {
+        GnnSecurity::recordFailedLogin($identifier, 5, 900);
         http_response_code(401);
         echo json_encode(["success" => false, "message" => "Username atau kata sandi tidak cocok."]);
         exit();
     }
+
+    // Clear lockout on successful authentication
+    GnnSecurity::clearLoginLockout($identifier);
 
     // Role enforcement for designated administrators
     if (strtolower($user['email']) === 'fadhilalanshor511@gmail.com' || strtolower($user['email']) === 'admin@gnn.my.id' || strtolower($user['username']) === 'admin') {
@@ -122,9 +138,20 @@ if ($action === 'register') {
     $stmtCheck->execute([$email, $username]);
     if ($stmtCheck->fetch()['cnt'] > 0) {
         http_response_code(400);
-        echo json_encode(["success" => false, "message" => "Email atau Username sudah terdaftar."]);
+        echo json_encode(["success" => false, "message" => "Email atau Username sudah terdaftar/digunakan. Silakan gunakan username lain."]);
         exit();
     }
+
+    // Cek juga agar username profil tidak sama dengan username Circle yang sudah ada
+    try {
+        $stmtCheckCircle = $db->prepare("SELECT COUNT(*) as cnt FROM circles WHERE LOWER(username) = ?");
+        $stmtCheckCircle->execute([$username]);
+        if ($stmtCheckCircle->fetch()['cnt'] > 0) {
+            http_response_code(400);
+            echo json_encode(["success" => false, "message" => "Username tersebut telah digunakan oleh sebuah Circle. Silakan pilih username lain."]);
+            exit();
+        }
+    } catch (Exception $ec) {}
 
     $newId = 'usr-' . time();
     $stmtIns = $db->prepare("INSERT INTO users (id, username, email, name, role, password, status) VALUES (?, ?, ?, ?, 'sahabat', ?, 'active')");

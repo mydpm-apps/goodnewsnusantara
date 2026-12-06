@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Gents — Aplikasi Gents & Gents Platform",
+  "short_name": "Gents",
+  "description": "Aplikasi Gents & Gents Platform oleh Good News Nusantara. Media sosial mikro, berita positif, dan komunitas kreator Indonesia.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#ffffff",
+  "theme_color": "#CC0000",
+  "lang": "id-ID",
+  "icons": [
+    {
+      "src": "/logo_gents/iconaplikasi%20dan%20favicon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo_gents/iconaplikasi%20dan%20favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo_gents/iconaplikasi%20dan%20favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -34,6 +34,10 @@ export interface Article {
   location: string;
   keywords?: string[];
   imageCredit?: string;
+  coverPosition?: string;
+  coverZoom?: number;
+  coverOffsetX?: number;
+  coverOffsetY?: number;
   likes: number;
   views: number;
   comments: { id: string; user: string; text: string; time: string }[];

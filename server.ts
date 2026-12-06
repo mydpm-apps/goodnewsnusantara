@@ -5,6 +5,9 @@ import fs from 'fs';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
+import { registerQrisRoutes } from './server/qris/routes.js';
+import { registerEconomyRoutes } from './server/economy/routes.js';
+import { processMonthlyRenewals } from './server/economy/economyStore.js';
 
 dotenv.config();
 
@@ -19,8 +22,143 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 console.log('Supabase Client initialized with URL:', supabaseUrl);
 
 const app = express();
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// --- Layer 2 Anti-DDoS & Security Middleware (Local / Hybrid Node.js) ---
+const ipRequestWindow = new Map<string, { count: number; resetTime: number; jailedUntil: number }>();
+
+function slugify(text: string): string {
+  return (text || '')
+    .toString()
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/[^\w\-]+/g, '')
+    .replace(/\-\-+/g, '-');
+}
+const BAD_USER_AGENTS = [
+  'sqlmap', 'nikto', 'wpscan', 'acunetix', 'masscan', 'nmap', 'dirbuster', 
+  'havij', 'netsparker', 'zgrab', 'gobuster', 'censys', 'fuzz', 'shodan'
+];
+
+app.use((req, res, next) => {
+  const ua = (req.headers['user-agent'] || '').toLowerCase();
+  if (BAD_USER_AGENTS.some(bad => ua.includes(bad))) {
+    return res.status(403).json({ error: 'Access forbidden: Suspicious User-Agent detected.' });
+  }
+
+  // Real client IP
+  const forwarded = req.headers['x-forwarded-for'];
+  const clientIp = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : (req.socket.remoteAddress || '127.0.0.1');
+
+  // Whitelist local loopback
+  if (clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === '::ffff:127.0.0.1') {
+    return next();
+  }
+
+  const now = Date.now();
+  let clientStats = ipRequestWindow.get(clientIp);
+
+  if (!clientStats || now > clientStats.resetTime) {
+    clientStats = { count: 0, resetTime: now + 60000, jailedUntil: clientStats?.jailedUntil || 0 };
+    ipRequestWindow.set(clientIp, clientStats);
+  }
+
+  // Check jail status (5 minutes)
+  if (clientStats.jailedUntil > now) {
+    const remainingSeconds = Math.ceil((clientStats.jailedUntil - now) / 1000);
+    res.setHeader('Retry-After', remainingSeconds);
+    return res.status(429).json({
+      error: 'Security Alert: Your IP has been temporarily restricted due to abnormal traffic burst.',
+      retryAfter: remainingSeconds
+    });
+  }
+
+  clientStats.count++;
+
+  // Limit: max 120 requests per minute, jail if exceeds 250 requests
+  if (clientStats.count > 250) {
+    clientStats.jailedUntil = now + 5 * 60 * 1000; // 5 min jail
+    return res.status(429).json({
+      error: 'Rate limit breached. IP temporarily blocked.',
+      retryAfter: 300
+    });
+  } else if (clientStats.count > 120) {
+    return res.status(429).json({
+      error: 'Too Many Requests. Please slow down.',
+      retryAfter: 60
+    });
+  }
+
+  next();
+});
+
+// Periodic cleanup for ipRequestWindow memory
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, stats] of ipRequestWindow.entries()) {
+    if (now > stats.resetTime && stats.jailedUntil <= now) {
+      ipRequestWindow.delete(ip);
+    }
+  }
+}, 5 * 60 * 1000);
+
+// Restrict payload sizes to prevent memory exhaustion attacks
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ limit: '15mb', extended: true }));
+
+// Static serving untuk file unggahan media (gambar & video terkompresi)
+const UPLOADS_DIR = path.resolve(__dirname, 'public', 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '30d', etag: true }));
+
+// Endpoint upload media (gambar/video base64 -> file statis di /uploads/)
+app.post('/api/upload', (req, res) => {
+  try {
+    const { dataUrl, filename, mimeType } = req.body || {};
+    if (!dataUrl || typeof dataUrl !== 'string') {
+      return res.status(400).json({ success: false, message: 'Data media tidak valid.' });
+    }
+    const matches = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!matches) {
+      return res.status(400).json({ success: false, message: 'Format dataUrl tidak valid.' });
+    }
+    const detectedMime = mimeType || matches[1];
+    const buffer = Buffer.from(matches[2], 'base64');
+
+    // Batasi ukuran file maksimal ~4MB raw (video hasil kompresi <= 2MB)
+    if (buffer.length > 5 * 1024 * 1024) {
+      return res.status(413).json({ success: false, message: 'Ukuran file terlalu besar (maksimal 5MB).' });
+    }
+
+    const extMap: Record<string, string> = {
+      'image/jpeg': '.jpg',
+      'image/jpg': '.jpg',
+      'image/png': '.png',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+      'video/mp4': '.mp4',
+      'video/webm': '.webm',
+      'video/quicktime': '.mov',
+    };
+    const safeOrigExt = filename ? path.extname(String(filename)).toLowerCase() : '';
+    const ext = extMap[detectedMime] || (safeOrigExt && safeOrigExt.length <= 5 ? safeOrigExt : '.bin');
+    const uniqueName = `gnn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+    const destPath = path.join(UPLOADS_DIR, uniqueName);
+    fs.writeFileSync(destPath, buffer);
+
+    return res.json({
+      success: true,
+      url: `/uploads/${uniqueName}`,
+      mimeType: detectedMime,
+      size: buffer.length,
+    });
+  } catch (err: any) {
+    console.error('Upload error:', err);
+    return res.status(500).json({ success: false, message: 'Gagal menyimpan file media.' });
+  }
+});
 
 // Initialize Gemini Client safely
 let ai: GoogleGenAI | null = null;
@@ -46,6 +184,12 @@ const DB_FILE = path.resolve(__dirname, 'gnn_news_db.json');
 const USERS_DB_FILE = path.resolve(__dirname, 'gnn_users_db.json');
 const GALLERY_DB_FILE = path.resolve(__dirname, 'gnn_gallery_db.json');
 const VIDEOS_DB_FILE = path.resolve(__dirname, 'gnn_videos_db.json');
+const TOPICS_DB_FILE = path.resolve(__dirname, 'gnn_topics_db.json');
+const FEEDS_DB_FILE = path.resolve(__dirname, 'gnn_feeds_db.json');
+const REPORTS_DB_FILE = path.resolve(__dirname, 'gnn_reports_db.json');
+const GENTSIGHT_MEMBERS_DB_FILE = path.resolve(__dirname, 'gnn_gentsight_members.json');
+const GENTSIGHT_PROJECTS_DB_FILE = path.resolve(__dirname, 'gnn_gentsight_projects.json');
+const GENTSIGHT_COMMISSIONS_DB_FILE = path.resolve(__dirname, 'gnn_gentsight_commissions.json');
 
 export type Role = 'admin' | 'reviewer' | 'sahabat';
 
@@ -59,6 +203,108 @@ export interface User {
   avatar?: string;
   createdAt: string;
   status: 'active' | 'inactive';
+  likedArticles?: string[];
+  likedFeeds?: string[];
+}
+
+export type GentsightMemberStatus = 'pending_verification' | 'approved' | 'rejected' | 'suspended';
+
+export interface GentsightMember {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  avatar?: string;
+  whatsapp: string;
+  instagramHandle: string;
+  instagramUrl: string;
+  niche: string;
+  followersCount?: number;
+  status: GentsightMemberStatus;
+  verificationNotes?: string;
+  joinedAt: string;
+  approvedAt?: string;
+  referralCode: string;
+  referredByCode?: string;
+  totalEarnings: number;
+  referralEarnings: number;
+}
+
+export interface GentsightProject {
+  id: string;
+  title: string;
+  brand: string;
+  description?: string;
+  kolMemberId: string;
+  kolName: string;
+  kolEmail?: string;
+  feeAmount: number;
+  status: 'ongoing' | 'completed' | 'cancelled';
+  completedAt?: string;
+  createdAt: string;
+  referrerMemberId?: string;
+  referrerName?: string;
+  referralCommissionAmount?: number;
+  isCommissionPaid: boolean;
+}
+
+export interface GentsightReferralCommission {
+  id: string;
+  referrerMemberId: string;
+  referredMemberId: string;
+  referredMemberName: string;
+  projectId: string;
+  projectTitle: string;
+  projectFee: number;
+  commissionRate: number;
+  commissionAmount: number;
+  status: 'pending' | 'credited' | 'withdrawn';
+  createdAt: string;
+}
+
+export interface Topic {
+  id: string;
+  name: string;
+  slug: string;
+  post_count: number;
+  created_at: string;
+}
+
+export interface FeedItem {
+  id: string;
+  type: 'gent' | 'reply' | 'article';
+  author: string;
+  author_username: string;
+  author_avatar?: string;
+  author_role?: string;
+  content: string;
+  media?: string[];
+  topic_id?: string;
+  topic_name?: string;
+  article_id?: string;
+  article_title?: string;
+  article_image?: string;
+  article_category?: string;
+  article_url?: string;
+  likes: string[]; // usernames who liked
+  reposts: string[]; // usernames who reposted
+  reply_to_id?: string | null;
+  reply_count: number;
+  created_at: string;
+  status: 'active' | 'reported' | 'hidden';
+}
+
+export type Feed = FeedItem;
+
+export interface FeedReport {
+  id: string;
+  target_id: string;
+  target_type: 'feed' | 'article';
+  reporter_username: string;
+  reason: string;
+  notes?: string;
+  created_at: string;
+  status: 'pending' | 'resolved' | 'dismissed';
 }
 
 export type ArticleStatus = 'draft' | 'review' | 'publish';
@@ -86,6 +332,10 @@ export interface Article {
   comments: { id: string; user: string; text: string; time: string }[];
   keywords?: string[];
   imageCredit?: string;
+  coverPosition?: string;
+  coverZoom?: number;
+  coverOffsetX?: number;
+  coverOffsetY?: number;
   isPhotoGallery?: boolean;
   photoCount?: number;
   videoDuration?: string;
@@ -120,7 +370,230 @@ export interface VideoItem {
   duration?: string;
 }
 
-const INITIAL_ARTICLES: Article[] = [];
+const INITIAL_ARTICLES: Article[] = [
+  {
+    id: 'gnn-101',
+    category: 'KABAR BAIK',
+    subCategory: 'PRESTASI DUNIA',
+    title: 'Sempat Menguat, Kini 1 USD Kembali ke Rp18.000',
+    content: `Kawasan Gunung Bromo di Jawa Timur kembali mencuri perhatian dunia sebagai salah satu destinasi wisata alam terpopuler dan terindah di Asia Tenggara.
+
+Dengan pemandangan kawah aktif yang megah dan lautan pasir berbisik yang eksotis, kawasan ini berhasil menerapkan pariwisata ramah lingkungan berbasis kearifan lokal masyarakat Suku Tengger.
+
+Kementerian Pariwisata dan Ekonomi Kreatif mencatat kunjungan wisatawan mancanegara ke Jawa Timur meningkat 34% berkat perbaikan infrastruktur dan promosi berkelanjutan.`,
+    image: 'https://images.unsplash.com/photo-1588668214407-6ea9a6d8c272?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Kawasan Gunung Bromo yang mempesona saat matahari terbit di Jawa Timur. (Dokumentasi GNN/Unsplash)',
+    breaking: true,
+    featured: true,
+    popularRank: 1,
+    bullets: [
+      'Gunung Bromo dinobatkan taman nasional terfavorit di Asia',
+      'Kearifan lokal Suku Tengger jadi pilar konservasi lingkungan',
+      'Kunjungan wisatawan naik 34% dorong ekonomi masyarakat lokal',
+      'Penerapan standar ecotourism berkelas internasional'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '5 menit lalu',
+    author: 'Fadhil Al Anshori',
+    authorEmail: 'fadhil@gnn.id',
+    editor: 'Tim Redaksi GNN',
+    location: 'Probolinggo, Good News Nusantara',
+    likes: 842,
+    views: 32400,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-102',
+    category: 'INSPIRASI',
+    subCategory: 'ANAK BANGSA',
+    title: 'Inovator Muda Sleman Ciptakan Filter Air Tenaga Surya, Bantu 40 Desa Bebas Krisis Air Bersih',
+    content: `Sekelompok mahasiswa teknik asal Sleman, Yogyakarta, berhasil mengembangkan alat penyaring air portabel bertenaga surya bernama TirtaSurya yang mampu memurnikan air keruh dan payau menjadi air siap minum dengan standar WHO.
+
+Alat ini memanfaatkan membran karbon aktif dari ampas tebu lokal serta teknologi sinar ultraviolet bertenaga panel surya efisiensi tinggi.
+
+Hingga September 2026, lebih dari 40 desa di kawasan pesisir Gunungkidul dan Nusa Tenggara Timur telah merasakan manfaat langsung dari teknologi terjangkau karya anak negeri ini.`,
+    image: 'https://images.unsplash.com/photo-1544717305-2782549b5136?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Anak-anak sekolah di pelosok desa menikmati air minum bersih hasil filtrasi bertenaga surya. (GNN/Istimewa)',
+    breaking: true,
+    featured: false,
+    popularRank: 2,
+    bullets: [
+      'Alat pemurni air bertenaga surya dengan biaya operasional Rp0',
+      'Gunakan filter alami karbon aktif dari limbah ampas tebu',
+      'Telah alirkan air bersih ke 40 desa rawan kekeringan',
+      'Raih penghargaan Young Innovator Summit di Jenewa'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '20 menit lalu',
+    author: 'Annisa Maharani',
+    authorEmail: 'annisa@gnn.id',
+    editor: 'Rizky Ramadhan',
+    location: 'Yogyakarta, Good News Nusantara',
+    likes: 650,
+    views: 25100,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-103',
+    category: 'BUDAYA',
+    subCategory: 'WARISAN NUSANTARA',
+    title: 'UNESCO Resmi Sahkan Reog Ponorogo dan Kebaya Indonesia sebagai Warisan Budaya Takbenda Dunia',
+    content: `Kabar membanggakan kembali datang dari panggung kebudayaan internasional. Sidang Komite Warisan Budaya Takbenda UNESCO di Paris resmi menetapkan seni pertunjukan Reog Ponorogo dan busana tradisional Kebaya ke dalam daftar Warisan Budaya Takbenda (Intangible Cultural Heritage) Dunia.
+
+Delegasi Indonesia yang dipimpin perwakilan seniman dan sejarawan mempresentasikan filosofi luhur di balik Reog dan Kebaya yang melambangkan keanggunan, kegigihan, dan harmoni keberagaman Indonesia.
+
+Penetapan ini diharapkan mempercepat pelestarian lintas generasi dan pemberdayaan para pengrajin dadak merak serta penenun kain nusantara di seluruh pelosok tanah air.`,
+    image: 'https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Penari dadak merak Reog Ponorogo tampil memukau dengan kostum megah penuh filosofi. (Dokumentasi GNN)',
+    breaking: false,
+    featured: false,
+    popularRank: 3,
+    bullets: [
+      'Reog Ponorogo & Kebaya diakui UNESCO sebagai warisan dunia',
+      'Bukti kekayaan narasi dan estetika adiluhung budaya nusantara',
+      'Apresiasi tinggi masyarakat dunia atas harmoni tradisi Indonesia',
+      'Dorong regenerasi pegiat seni tradisi di berbagai daerah'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '45 menit lalu',
+    author: 'Bagus Wicaksono',
+    authorEmail: 'bagus@gnn.id',
+    editor: 'Desk Budaya GNN',
+    location: 'Paris, Good News Nusantara',
+    likes: 1240,
+    views: 48900,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-104',
+    category: 'PARIWISATA',
+    subCategory: 'DESA WISATA',
+    title: 'Desa Wisata Penglipuran Bali Raih Predikat Desa Terbersih di Dunia Versi Green Destinations',
+    content: `Desa Adat Penglipuran di Kabupaten Bangli, Bali, kembali dinobatkan sebagai salah satu desa terbersih dan paling lestari di dunia dalam ajang Global Green Destinations Summit 2026.
+
+Tata kelola desa yang berakar kuat pada falsafah Tri Hita Karana—harmoni antara manusia, alam semesta, dan Sang Pencipta—menjadikan desa ini bebas polusi kendaraan bermotor, asri dengan rerimbunan hutan bambu sakral, serta bersih dari sampah plastik.
+
+Penghargaan ini menjadi inspirasi nyata bagi ratusan desa wisata lainnya di Indonesia untuk mengedepankan kearifan lokal dalam menjaga ekosistem bumi.`,
+    image: 'https://images.unsplash.com/photo-1537996194471-e657df975ab4?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Deretan rumah adat tertata rapi di Desa Adat Penglipuran yang sejuk dan asri. (GNN/Shutterstock)',
+    breaking: false,
+    featured: false,
+    popularRank: 4,
+    bullets: [
+      'Penglipuran kembali raih predikat desa terbersih dunia',
+      'Terapkan filosofi Tri Hita Karana dalam tata kelola lingkungan',
+      'Bebas kendaraan bermotor dengan hutan bambu lestari seluas 45 ha',
+      'Model percontohan pariwisata berkelanjutan global'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '1 jam lalu',
+    author: 'Ni Luh Made',
+    authorEmail: 'niluh@gnn.id',
+    editor: 'Tim Redaksi GNN',
+    location: 'Bangli, Good News Nusantara',
+    likes: 980,
+    views: 31200,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-105',
+    category: 'ALAM',
+    subCategory: 'KONSERVASI FAUNA',
+    title: 'Dua Anak Badak Jawa Kembali Lahir di Taman Nasional Ujung Kulon, Populasi Tumbuh Sehat',
+    content: `Kamera jebak (camera trap) Balai Taman Nasional Ujung Kulon (TNUK) di Banten berhasil merekam kelahiran dua ekor anak badak jawa (Rhinoceros sondaicus) yang sehat bersama induknya di semenanjung Ujung Kulon.
+
+Kelahiran satwa paling langka di dunia ini menjadi kabar yang sangat menggembirakan bagi upaya konservasi global. Keberhasilan ini tak lepas dari kerja keras tim patroli Rhino Protection Unit (RPU) dan masyarakat adat sekitar yang konsisten menjaga habitat dari perambahan liar.
+
+Kementerian LHK menegaskan komitmen untuk terus memperluas zona perlindungan dan habitat kedua (second habitat) guna memastikan kelangsungan hidup spesies ikonik Indonesia ini.`,
+    image: 'https://images.unsplash.com/photo-1534567153574-2b12153a87f0?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Satwa endemik langka di alam liar Ujung Kulon Banten. (Balai TNUK/KemenLHK)',
+    breaking: false,
+    featured: false,
+    popularRank: 5,
+    bullets: [
+      'Dua ekor anak badak jawa terekam camera trap dalam kondisi sehat',
+      'Bukti keberhasilan proteksi habitat ketat di Semenanjung Ujung Kulon',
+      'Kerja sama solid tim konservasi dan masyarakat penjaga hutan',
+      'Kabar positif perlindungan keanekaragaman hayati nusantara'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '2 jam lalu',
+    author: 'Wahyu Hidayat',
+    authorEmail: 'wahyu@gnn.id',
+    editor: 'Tim Sains GNN',
+    location: 'Pandeglang, Good News Nusantara',
+    likes: 810,
+    views: 22800,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-106',
+    category: 'EKONOMI',
+    subCategory: 'KEMANDIRIAN PANGAN',
+    title: 'Petani Milenial Sukabumi Sukses Ekspor 50 Ton Kopi Arabika Specialty ke Pasar Eropa',
+    content: `Koperasi petani muda binaan di kawasan lereng Gunung Gede Pangrango, Sukabumi, sukses melepas ekspor perdana 50 ton biji kopi arabika specialty ke Jerman dan Belanda.
+
+Kopi yang dibudidayakan secara agroforestri ramah lingkungan ini berhasil meraih skor cupping 87,5 poin karena profil rasa rempah dan buah tropis yang khas.
+
+Langkah ini membuktikan bahwa generasi muda desa mampu berdaya saing global melalui modernisasi pascapanen dan pemasaran digital tanpa harus meninggalkan kampung halaman.`,
+    image: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Biji kopi arabika berkualitas prima siap dikemas untuk pasar ekspor. (Dokumentasi GNN)',
+    breaking: false,
+    featured: false,
+    bullets: [
+      'Petani milenial ekspor 50 ton kopi specialty ke Jerman & Belanda',
+      'Raih skor cupping tinggi 87,5 poin dengan metode ramah alam',
+      'Meningkatkan taraf hidup ratusan keluarga pekebun lereng gunung',
+      'Inspirasi wirausaha agro modern anak bangsa'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '3 jam lalu',
+    author: 'Rahmat Fadillah',
+    authorEmail: 'rahmat@gnn.id',
+    editor: 'Desk Ekonomi GNN',
+    location: 'Sukabumi, Good News Nusantara',
+    likes: 540,
+    views: 18700,
+    comments: [],
+    status: 'publish'
+  },
+  {
+    id: 'gnn-107',
+    category: 'TEKNOLOGI',
+    subCategory: 'INOVASI PERTANIAN',
+    title: 'Peneliti IPB Kembangkan Varietas Padi Amfibi, Tahan Rendaman Banjir dan Tahan Kekeringan',
+    content: `Tim peneliti dari Institut Pertanian Bogor (IPB University) meluncurkan varietas padi unggul amfibi hasil pemuliaan genetik tanaman lokal yang mampu beradaptasi pada dua kondisi ekstrem: tahan terendam banjir hingga 14 hari dan tetap berproduksi tinggi di lahan kering minim air.
+
+Uji coba lapangan di Subang dan Karawang menunjukkan produktivitas varietas ini mencapai 8,4 ton gabah kering panen per hektare, melampaui rata-rata padi konvensional.
+
+Inovasi ini menjadi angin segar bagi ketahanan pangan nasional di tengah tantangan perubahan iklim global.`,
+    image: 'https://images.unsplash.com/photo-1500937386664-56d1dfef3854?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Hamparan sawah padi hijau yang subur di kawasan lumbung padi Jawa Barat. (GNN/Istimewa)',
+    breaking: false,
+    featured: false,
+    bullets: [
+      'Varietas padi amfibi tahan rendaman banjir 14 hari & kekeringan',
+      'Produktivitas capai 8,4 ton/hektare di uji coba Subang-Karawang',
+      'Solusi strategis ketahanan pangan di era perubahan iklim',
+      'Karya riset unggulan civitas akademika IPB University'
+    ],
+    date: 'Selasa, 29 Sep 2026',
+    timeAgo: '4 jam lalu',
+    author: 'Dewi Anggraini',
+    authorEmail: 'dewi@gnn.id',
+    editor: 'Tim Sains GNN',
+    location: 'Bogor, Good News Nusantara',
+    likes: 720,
+    views: 20400,
+    comments: [],
+    status: 'publish'
+  }
+];
 
 // Initial Users Data
 const INITIAL_USERS: User[] = [
@@ -196,6 +669,10 @@ function mapDbToArticle(row: any): Article {
     location: row.location || 'Jakarta, Good News Nusantara',
     keywords: Array.isArray(row.keywords) ? row.keywords : [],
     imageCredit: row.image_credit || row.imageCredit || '',
+    coverPosition: row.cover_position || row.coverPosition || '50% 50%',
+    coverZoom: typeof row.cover_zoom === 'number' ? row.cover_zoom : 1,
+    coverOffsetX: typeof row.cover_offset_x === 'number' ? row.cover_offset_x : 0,
+    coverOffsetY: typeof row.cover_offset_y === 'number' ? row.cover_offset_y : 0,
     likes: row.likes || 0,
     views: row.views || 0,
     comments: Array.isArray(row.comments) ? row.comments : [],
@@ -229,6 +706,10 @@ function mapArticleToDb(art: Article): any {
     location: art.location,
     keywords: art.keywords || [],
     image_credit: art.imageCredit,
+    cover_position: art.coverPosition || '50% 50%',
+    cover_zoom: art.coverZoom || 1,
+    cover_offset_x: art.coverOffsetX || 0,
+    cover_offset_y: art.coverOffsetY || 0,
     likes: art.likes || 0,
     views: art.views || 0,
     comments: art.comments || [],
@@ -245,7 +726,9 @@ function loadNews(): Article[] {
     try {
       const data = fs.readFileSync(DB_FILE, 'utf-8');
       const parsed: Article[] = JSON.parse(data);
-      return parsed.map(a => ({ ...a, status: a.status || 'publish' }));
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map(a => ({ ...a, status: a.status || 'publish' }));
+      }
     } catch (e) {
       console.error('Error loading GNN news DB:', e);
     }
@@ -264,9 +747,13 @@ function saveNews(articles: Article[]) {
 async function loadNewsAsync(): Promise<Article[]> {
   try {
     const { data, error } = await supabase.from('articles').select('*').order('created_at', { ascending: false });
-    if (!error && Array.isArray(data)) {
-      saveNews(data.map(mapDbToArticle));
-      return data.map(mapDbToArticle);
+    if (!error && Array.isArray(data) && data.length > 0) {
+      const dbArticles = data.map(mapDbToArticle);
+      const localArticles = loadNews();
+      const dbIds = new Set(dbArticles.map(a => a.id));
+      const combined = [...dbArticles, ...localArticles.filter(a => !dbIds.has(a.id))];
+      saveNews(combined);
+      return combined;
     }
   } catch (e) {
     console.warn('Supabase articles fetch fallback to local DB:', e);
@@ -548,6 +1035,126 @@ async function saveVideoAsync(item: VideoItem): Promise<void> {
   }
 }
 
+// Topics DB Helpers
+function loadTopics(): Topic[] {
+  try {
+    if (fs.existsSync(TOPICS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(TOPICS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading topics DB:', e);
+  }
+  return [];
+}
+
+function saveTopics(topics: Topic[]) {
+  try {
+    fs.writeFileSync(TOPICS_DB_FILE, JSON.stringify(topics, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving topics DB:', e);
+  }
+}
+
+// Feeds DB Helpers
+function loadFeeds(): FeedItem[] {
+  try {
+    if (fs.existsSync(FEEDS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(FEEDS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading feeds DB:', e);
+  }
+  return [];
+}
+
+function saveFeeds(feeds: FeedItem[]) {
+  try {
+    fs.writeFileSync(FEEDS_DB_FILE, JSON.stringify(feeds, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving feeds DB:', e);
+  }
+}
+
+// Reports DB Helpers
+function loadReports(): FeedReport[] {
+  try {
+    if (fs.existsSync(REPORTS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(REPORTS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading reports DB:', e);
+  }
+  return [];
+}
+
+function saveReports(reports: FeedReport[]) {
+  try {
+    fs.writeFileSync(REPORTS_DB_FILE, JSON.stringify(reports, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving reports DB:', e);
+  }
+}
+
+// Gentsight Members DB Helpers
+function loadGentsightMembers(): GentsightMember[] {
+  try {
+    if (fs.existsSync(GENTSIGHT_MEMBERS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(GENTSIGHT_MEMBERS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading gentsight members DB:', e);
+  }
+  return [];
+}
+
+function saveGentsightMembers(members: GentsightMember[]) {
+  try {
+    fs.writeFileSync(GENTSIGHT_MEMBERS_DB_FILE, JSON.stringify(members, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving gentsight members DB:', e);
+  }
+}
+
+// Gentsight Projects DB Helpers
+function loadGentsightProjects(): GentsightProject[] {
+  try {
+    if (fs.existsSync(GENTSIGHT_PROJECTS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(GENTSIGHT_PROJECTS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading gentsight projects DB:', e);
+  }
+  return [];
+}
+
+function saveGentsightProjects(projects: GentsightProject[]) {
+  try {
+    fs.writeFileSync(GENTSIGHT_PROJECTS_DB_FILE, JSON.stringify(projects, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving gentsight projects DB:', e);
+  }
+}
+
+// Gentsight Commissions DB Helpers
+function loadGentsightCommissions(): GentsightReferralCommission[] {
+  try {
+    if (fs.existsSync(GENTSIGHT_COMMISSIONS_DB_FILE)) {
+      return JSON.parse(fs.readFileSync(GENTSIGHT_COMMISSIONS_DB_FILE, 'utf-8'));
+    }
+  } catch (e) {
+    console.error('Error loading gentsight commissions DB:', e);
+  }
+  return [];
+}
+
+function saveGentsightCommissions(commissions: GentsightReferralCommission[]) {
+  try {
+    fs.writeFileSync(GENTSIGHT_COMMISSIONS_DB_FILE, JSON.stringify(commissions, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('Error saving gentsight commissions DB:', e);
+  }
+}
+
 async function deleteVideoAsync(id: string): Promise<void> {
   saveVideos(loadVideos().filter(v => v.id !== id));
   try {
@@ -616,11 +1223,31 @@ app.get('/api/supabase/status', async (req, res) => {
 
 // 1. Get articles (supports ?status=publish|review|draft & ?authorEmail=...)
 app.get('/api/news', async (req, res) => {
-  let articles = await loadNewsAsync();
-  const { status, authorEmail, role } = req.query;
+  const { status, authorEmail, role, category, page, limit } = req.query;
+  let articles: Article[] = [];
 
-  if (status) {
-    articles = articles.filter(a => a.status === status);
+  try {
+    const params = new URLSearchParams();
+    if (status) params.set('status', String(status));
+    if (category) params.set('category', String(category));
+    if (page) params.set('page', String(page));
+    if (limit) params.set('limit', String(limit));
+
+    const queryString = params.toString();
+    const gentsUrl = `https://gents.my.id/api/articles_all.php${queryString ? `?${queryString}` : ''}`;
+    const response = await fetch(gentsUrl);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const payload: any = await response.json();
+    articles = Array.isArray(payload) ? payload : (payload?.data || payload?.articles || []);
+  } catch (err) {
+    console.error('Gagal mengambil artikel dari Gents API:', err);
+    return res.status(502).json({
+      success: false,
+      message: 'Gagal mengambil artikel dari Gents API.',
+      data: []
+    });
   }
 
   // Sahabat access filter: if requested by sahabat role or specified authorEmail
@@ -674,8 +1301,111 @@ app.post('/api/news', async (req, res) => {
   };
 
   await saveNewsItemAsync(newArticle);
+
+  // Otomatis buatkan postingan Feed tautan artikel jika status = publish
+  if (newArticle.status === 'publish') {
+    try {
+      const feeds = loadFeeds();
+      const authorUsername = (authorEmail || '').split('@')[0].toLowerCase() || slugify(author || 'redaksi');
+      const catSlug = slugify(newArticle.category || 'berita');
+      const titleSlug = slugify(newArticle.title || newArticle.id);
+      const articleUrl = `/${catSlug}/${titleSlug}`;
+
+      const feedPost: Feed = {
+        id: 'gent-art-' + Date.now(),
+        type: 'article',
+        author: newArticle.author || 'Redaksi Good News Nusantara',
+        author_username: authorUsername,
+        author_avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+        author_role: 'sahabat',
+        content: `Mempublikasikan artikel baru: "${newArticle.title}"`,
+        topic_name: newArticle.category,
+        article_id: newArticle.id,
+        article_title: newArticle.title,
+        article_image: newArticle.image,
+        article_category: newArticle.category,
+        article_url: articleUrl,
+        likes: [],
+        reposts: [],
+        reply_count: 0,
+        status: 'active',
+        created_at: new Date().toISOString()
+      };
+
+      feeds.unshift(feedPost);
+      saveFeeds(feeds);
+    } catch (e) {
+      console.error('Error auto-creating feed for article:', e);
+    }
+  }
+
   res.json({ success: true, data: newArticle });
 });
+
+// Helper: Hapus semua feed & komentar yang terhubung ke articleId tertentu
+function removeFeedsByArticleId(articleId: string) {
+  try {
+    const feeds = loadFeeds();
+    const targetFeedIds = new Set(
+      feeds.filter(f => f.article_id === articleId).map(f => f.id)
+    );
+    if (targetFeedIds.size === 0) return;
+
+    // Kumpulkan juga reply bertingkat (jika ada)
+    let added = true;
+    while (added) {
+      added = false;
+      for (const f of feeds) {
+        if (f.reply_to_id && targetFeedIds.has(f.reply_to_id) && !targetFeedIds.has(f.id)) {
+          targetFeedIds.add(f.id);
+          added = true;
+        }
+      }
+    }
+
+    const remaining = feeds.filter(f => !targetFeedIds.has(f.id));
+    saveFeeds(remaining);
+  } catch (e) {
+    console.error('Error removing feeds by articleId:', e);
+  }
+}
+
+// Helper: Pastikan ada feed untuk artikel yang dipublish
+function ensureArticleFeed(article: Article): FeedItem {
+  const feeds = loadFeeds();
+  const existing = feeds.find(f => f.article_id === article.id && f.type === 'article' && !f.reply_to_id);
+  if (existing) return existing;
+
+  const authorUsername = (article.authorEmail || '').split('@')[0].toLowerCase() || slugify(article.author || 'redaksi');
+  const catSlug = slugify(article.category || 'berita');
+  const titleSlug = slugify(article.title || article.id);
+  const articleUrl = `/#/${authorUsername}/${titleSlug}`;
+
+  const feedPost: FeedItem = {
+    id: 'gent-art-' + Date.now(),
+    type: 'article',
+    author: article.author || 'Redaksi Good News Nusantara',
+    author_username: authorUsername,
+    author_avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+    author_role: 'sahabat',
+    content: `Mempublikasikan artikel baru: "${article.title}"`,
+    topic_name: article.category,
+    article_id: article.id,
+    article_title: article.title,
+    article_image: article.image,
+    article_category: article.category,
+    article_url: articleUrl,
+    likes: [],
+    reposts: [],
+    reply_count: Array.isArray(article.comments) ? article.comments.length : 0,
+    status: 'active',
+    created_at: new Date().toISOString()
+  };
+
+  feeds.unshift(feedPost);
+  saveFeeds(feeds);
+  return feedPost;
+}
 
 // 3. Edit article
 app.put('/api/news/:id', async (req, res) => {
@@ -695,6 +1425,15 @@ app.put('/api/news/:id', async (req, res) => {
   };
 
   await saveNewsItemAsync(updatedArticle);
+
+  // Sinkronkan status arsip/draft vs publish ke Feeds & komentar
+  const nextStatus = String(updatedArticle.status || 'publish').toLowerCase();
+  if (nextStatus !== 'publish' && nextStatus !== 'published') {
+    removeFeedsByArticleId(id);
+  } else {
+    ensureArticleFeed(updatedArticle);
+  }
+
   res.json({ success: true, data: updatedArticle });
 });
 
@@ -709,7 +1448,8 @@ app.delete('/api/news/:id', async (req, res) => {
   }
 
   await deleteNewsItemAsync(id);
-  res.json({ success: true, message: 'Artikel berhasil dihapus.' });
+  removeFeedsByArticleId(id);
+  res.json({ success: true, message: 'Artikel beserta Gents dan komentar terkait berhasil dihapus.' });
 });
 
 // --- AUTH & LOGIN ROUTE ---
@@ -1165,26 +1905,438 @@ app.post('/api/settings/restore', (req, res) => {
   }
 });
 
-// 5. Like article
+// 5. Like article (Requires username in body or header)
 app.post('/api/news/:id/like', async (req, res) => {
   const articles = await loadNewsAsync();
   const { id } = req.params;
-  const article = articles.find(a => a.id === id);
+  const { username } = req.body;
 
+  if (!username) {
+    return res.status(401).json({ success: false, message: 'Harus login untuk menyukai artikel.' });
+  }
+
+  const article = articles.find(a => a.id === id);
   if (!article) {
     return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
   }
 
-  article.likes = (article.likes || 0) + 1;
+  // Update user likes history
+  const users = await loadUsersAsync();
+  const user = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  let userLiked = false;
+
+  if (user) {
+    user.likedArticles = user.likedArticles || [];
+    const idx = user.likedArticles.indexOf(id);
+    if (idx === -1) {
+      user.likedArticles.push(id);
+      article.likes = (article.likes || 0) + 1;
+      userLiked = true;
+    } else {
+      user.likedArticles.splice(idx, 1);
+      article.likes = Math.max(0, (article.likes || 1) - 1);
+      userLiked = false;
+    }
+    await saveUserAsync(user);
+  } else {
+    article.likes = (article.likes || 0) + 1;
+    userLiked = true;
+  }
+
   await saveNewsItemAsync(article);
-  res.json({ success: true, likes: article.likes });
+  res.json({ success: true, likes: article.likes, userLiked });
 });
 
-// 6. Comment on article
+// ==========================================
+// FEEDS, TOPICS & REPORTS API ENDPOINTS
+// ==========================================
+
+// Get all topics
+app.get('/api/topics', (req, res) => {
+  const topics = loadTopics();
+  res.json({ success: true, data: topics });
+});
+
+// Create new topic
+app.post('/api/topics', (req, res) => {
+  const { name } = req.body;
+  if (!name || !name.trim()) {
+    return res.status(400).json({ success: false, message: 'Nama topik wajib diisi.' });
+  }
+  const topics = loadTopics();
+  const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
+  const existing = topics.find(t => t.slug === slug || t.name.toLowerCase() === name.trim().toLowerCase());
+  if (existing) {
+    return res.json({ success: true, data: existing });
+  }
+
+  const newTopic: Topic = {
+    id: 'topik-' + Date.now(),
+    name: name.trim(),
+    slug,
+    post_count: 0,
+    created_at: new Date().toISOString()
+  };
+
+  topics.push(newTopic);
+  saveTopics(topics);
+  res.status(201).json({ success: true, data: newTopic });
+});
+
+// Get feeds with filtering & FYP mode (terbaru, teramai, diikuti) with limit & offset (10 per batch)
+app.get('/api/feeds', (req, res) => {
+  const { topic, author, reply_to_id, article_id, tab, mode, limit, offset, currentUser } = req.query;
+  let feeds = loadFeeds().filter(f => f.status !== 'hidden');
+
+  if (article_id) {
+    feeds = feeds.filter(f => f.article_id === String(article_id) && !f.reply_to_id);
+  }
+
+  if (topic) {
+    feeds = feeds.filter(f => f.topic_id === topic || (f.topic_name && f.topic_name.toLowerCase() === String(topic).toLowerCase()));
+  }
+
+  if (author) {
+    const authorStr = String(author).toLowerCase();
+    if (tab === 'reply') {
+      feeds = feeds.filter(f => f.author_username.toLowerCase() === authorStr && f.reply_to_id);
+    } else if (tab === 'repost') {
+      feeds = feeds.filter(f => f.reposts && f.reposts.map(r => r.toLowerCase()).includes(authorStr));
+    } else if (tab === 'media') {
+      feeds = feeds.filter(f => f.author_username.toLowerCase() === authorStr && f.media && f.media.length > 0);
+    } else {
+      // Default 'post': all authored by this user
+      feeds = feeds.filter(f => f.author_username.toLowerCase() === authorStr);
+    }
+  } else if (reply_to_id) {
+    feeds = feeds.filter(f => f.reply_to_id === reply_to_id);
+  } else if (!tab || tab === 'all') {
+    // Top-level feeds only on main timeline
+    feeds = feeds.filter(f => !f.reply_to_id);
+  }
+
+  // Unified FYP Composite Algorithm:
+  // "terbaru teramai diikuti itu berjalan bersama-sama. bukan filterisasi"
+  // Score formula combines:
+  // 1. Recency: Decay over time (halflife around 24-48 hours)
+  // 2. Engagement / Popularity: (likes * 2) + (reposts * 3) + (replies * 2)
+  // 3. Affinity / Diikuti: Boost for posts by the current logged-in user or active authors
+  const cur = currentUser ? String(currentUser).toLowerCase() : '';
+  const now = Date.now();
+
+  feeds.sort((a, b) => {
+    // Engagement points
+    const engA = (a.likes?.length || 0) * 2 + (a.reposts?.length || 0) * 3 + (a.reply_count || 0) * 2;
+    const engB = (b.likes?.length || 0) * 2 + (b.reposts?.length || 0) * 3 + (b.reply_count || 0) * 2;
+
+    // Recency (hours ago)
+    const hoursAgoA = Math.max(0.1, (now - new Date(a.created_at).getTime()) / (1000 * 60 * 60));
+    const hoursAgoB = Math.max(0.1, (now - new Date(b.created_at).getTime()) / (1000 * 60 * 60));
+
+    // Followed/Affinity factor
+    const affA = (cur && a.author_username.toLowerCase() === cur) ? 1.5 : (a.author_role === 'admin' ? 1.2 : 1.0);
+    const affB = (cur && b.author_username.toLowerCase() === cur) ? 1.5 : (b.author_role === 'admin' ? 1.2 : 1.0);
+
+    // Gravity / HackerNews-style ranking: (Engagement + 1) * Affinity / (hoursAgo + 2)^1.5
+    const scoreA = ((engA + 1) * affA) / Math.pow(hoursAgoA + 2, 1.2);
+    const scoreB = ((engB + 1) * affB) / Math.pow(hoursAgoB + 2, 1.2);
+
+    return scoreB - scoreA || new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  });
+
+  // Pagination (default limit 10, offset 0)
+  const lim = limit ? parseInt(String(limit), 10) : 10;
+  const off = offset ? parseInt(String(offset), 10) : 0;
+  const total = feeds.length;
+  const paginated = feeds.slice(off, off + lim);
+  const hasMore = off + lim < total;
+
+  res.json({
+    success: true,
+    data: paginated,
+    total,
+    hasMore,
+    nextOffset: hasMore ? off + lim : null
+  });
+});
+
+// Get single feed detail + replies
+app.get('/api/feeds/:id', (req, res) => {
+  const { id } = req.params;
+  const feeds = loadFeeds().filter(f => f.status !== 'hidden');
+  const feed = feeds.find(f => f.id === id);
+  if (!feed) {
+    return res.status(404).json({ success: false, message: 'Gent tidak ditemukan.' });
+  }
+  const replies = feeds.filter(f => f.reply_to_id === id);
+  res.json({ success: true, data: feed, replies });
+});
+
+// Delete feed (and its replies)
+app.delete('/api/feeds/:id', (req, res) => {
+  const { id } = req.params;
+  const feeds = loadFeeds();
+  const target = feeds.find(f => f.id === id);
+  if (!target) {
+    return res.status(404).json({ success: false, message: 'Gent tidak ditemukan.' });
+  }
+
+  // Jika ini adalah reply, kurangi reply_count pada parent-nya
+  if (target.reply_to_id) {
+    const parent = feeds.find(f => f.id === target.reply_to_id);
+    if (parent && parent.reply_count > 0) {
+      parent.reply_count -= 1;
+    }
+  }
+
+  const toDelete = new Set<string>([id]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const f of feeds) {
+      if (f.reply_to_id && toDelete.has(f.reply_to_id) && !toDelete.has(f.id)) {
+        toDelete.add(f.id);
+        added = true;
+      }
+    }
+  }
+
+  const remaining = feeds.filter(f => !toDelete.has(f.id));
+  saveFeeds(remaining);
+  res.json({ success: true, message: 'Gent berhasil dihapus.' });
+});
+
+// Create new feed / Gent / reply
+app.post('/api/feeds', async (req, res) => {
+  const {
+    author,
+    author_username,
+    author_avatar,
+    author_role,
+    content,
+    media,
+    topic_id,
+    topic_name,
+    reply_to_id,
+    type,
+    article_id,
+    article_title,
+    article_image,
+    article_category,
+    article_url,
+  } = req.body;
+
+  const hasContent = typeof content === 'string' && content.trim().length > 0;
+  const hasMedia = Array.isArray(media) && media.length > 0;
+  const hasArticle = !!article_id;
+
+  if (!author_username || (!hasContent && !hasMedia && !hasArticle)) {
+    return res.status(400).json({ success: false, message: 'Penulis dan isi atau media Gent wajib diisi.' });
+  }
+
+  const feeds = loadFeeds();
+  const newFeed: FeedItem = {
+    id: 'gent-' + Date.now(),
+    type: type || (reply_to_id ? 'reply' : article_id ? 'article' : 'gent'),
+    author: author || author_username,
+    author_username,
+    author_avatar: author_avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+    author_role: author_role || 'sahabat',
+    content: hasContent ? content.trim() : '',
+    media: Array.isArray(media) ? media : [],
+    topic_id: topic_id || undefined,
+    topic_name: topic_name || undefined,
+    article_id: article_id || undefined,
+    article_title: article_title || undefined,
+    article_image: article_image || undefined,
+    article_category: article_category || undefined,
+    article_url: article_url || undefined,
+    likes: [],
+    reposts: [],
+    reply_to_id: reply_to_id || null,
+    reply_count: 0,
+    created_at: new Date().toISOString(),
+    status: 'active'
+  };
+
+  // If this is a reply, increment parent's reply_count & sync to article comments if parent is an article feed
+  if (reply_to_id) {
+    const parent = feeds.find(f => f.id === reply_to_id);
+    if (parent) {
+      parent.reply_count = (parent.reply_count || 0) + 1;
+
+      if (parent.article_id) {
+        try {
+          const articles = await loadNewsAsync();
+          const linkedArticle = articles.find(a => a.id === parent.article_id);
+          if (linkedArticle) {
+            linkedArticle.comments = linkedArticle.comments || [];
+            linkedArticle.comments.unshift({
+              id: newFeed.id,
+              user: newFeed.author || newFeed.author_username,
+              text: newFeed.content,
+              time: 'Baru saja'
+            });
+            await saveNewsItemAsync(linkedArticle);
+          }
+        } catch (syncErr) {
+          console.error('Failed syncing reply to article comments:', syncErr);
+        }
+      }
+    }
+  }
+
+  // Increment topic post_count
+  if (topic_id || topic_name) {
+    const topics = loadTopics();
+    const targetTopic = topics.find(t => t.id === topic_id || t.name.toLowerCase() === (topic_name || '').toLowerCase());
+    if (targetTopic) {
+      targetTopic.post_count = (targetTopic.post_count || 0) + 1;
+      saveTopics(topics);
+    }
+  }
+
+  feeds.unshift(newFeed);
+  saveFeeds(feeds);
+  res.status(201).json({ success: true, data: newFeed });
+});
+
+// Like / Unlike feed
+app.post('/api/feeds/:id/like', async (req, res) => {
+  const { id } = req.params;
+  const { username } = req.body;
+
+  if (!username) {
+    return res.status(401).json({ success: false, message: 'Harus login untuk menyukai Gent.' });
+  }
+
+  const feeds = loadFeeds();
+  const feed = feeds.find(f => f.id === id);
+  if (!feed) {
+    return res.status(404).json({ success: false, message: 'Gent tidak ditemukan.' });
+  }
+
+  feed.likes = feed.likes || [];
+  const uIndex = feed.likes.findIndex(u => u.toLowerCase() === username.toLowerCase());
+  let userLiked = false;
+
+  if (uIndex === -1) {
+    feed.likes.push(username);
+    userLiked = true;
+  } else {
+    feed.likes.splice(uIndex, 1);
+    userLiked = false;
+  }
+  saveFeeds(feeds);
+
+  // Update user likedFeeds
+  const users = await loadUsersAsync();
+  const user = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  if (user) {
+    user.likedFeeds = user.likedFeeds || [];
+    const lfIdx = user.likedFeeds.indexOf(id);
+    if (userLiked && lfIdx === -1) {
+      user.likedFeeds.push(id);
+    } else if (!userLiked && lfIdx !== -1) {
+      user.likedFeeds.splice(lfIdx, 1);
+    }
+    await saveUserAsync(user);
+  }
+
+  res.json({ success: true, likesCount: feed.likes.length, userLiked });
+});
+
+// Repost / Un-repost feed
+app.post('/api/feeds/:id/repost', (req, res) => {
+  const { id } = req.params;
+  const { username } = req.body;
+
+  if (!username) {
+    return res.status(401).json({ success: false, message: 'Harus login untuk repost Gent.' });
+  }
+
+  const feeds = loadFeeds();
+  const feed = feeds.find(f => f.id === id);
+  if (!feed) {
+    return res.status(404).json({ success: false, message: 'Gent tidak ditemukan.' });
+  }
+
+  feed.reposts = feed.reposts || [];
+  const rIndex = feed.reposts.findIndex(u => u.toLowerCase() === username.toLowerCase());
+  let userReposted = false;
+
+  if (rIndex === -1) {
+    feed.reposts.push(username);
+    userReposted = true;
+  } else {
+    feed.reposts.splice(rIndex, 1);
+    userReposted = false;
+  }
+  saveFeeds(feeds);
+
+  res.json({ success: true, repostsCount: feed.reposts.length, userReposted });
+});
+
+// Report feed or article
+app.post('/api/feeds/:id/report', (req, res) => {
+  const { id } = req.params;
+  const { reporter_username, reason, notes, target_type } = req.body;
+
+  if (!reason) {
+    return res.status(400).json({ success: false, message: 'Alasan laporan wajib dipilih.' });
+  }
+
+  const reports = loadReports();
+  const newReport: FeedReport = {
+    id: 'rep-' + Date.now(),
+    target_id: id,
+    target_type: target_type || 'feed',
+    reporter_username: reporter_username || 'anonymous',
+    reason,
+    notes: notes || '',
+    created_at: new Date().toISOString(),
+    status: 'pending'
+  };
+
+  reports.push(newReport);
+  saveReports(reports);
+
+  res.json({ success: true, message: 'Laporan Anda telah diterima oleh tim moderasi GNN.' });
+});
+
+// Get user liked items (for private Suka tab in profile)
+app.get('/api/users/:username/likes', async (req, res) => {
+  const { username } = req.params;
+  const users = await loadUsersAsync();
+  const user = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+
+  if (!user) {
+    return res.status(404).json({ success: false, message: 'Pengguna tidak ditemukan.' });
+  }
+
+  const likedArticleIds = user.likedArticles || [];
+  const likedFeedIds = user.likedFeeds || [];
+
+  const allArticles = await loadNewsAsync();
+  const allFeeds = loadFeeds();
+
+  const articles = allArticles.filter(a => likedArticleIds.includes(a.id));
+  const feeds = allFeeds.filter(f => likedFeedIds.includes(f.id));
+
+  res.json({
+    success: true,
+    data: {
+      articles,
+      feeds
+    }
+  });
+});
+
+// 6. Comment on article (1 data sync dengan feed Gents artikel)
 app.post('/api/news/:id/comment', async (req, res) => {
   const articles = await loadNewsAsync();
   const { id } = req.params;
-  const { user, text } = req.body;
+  const { user, username, text } = req.body;
 
   if (!user || !text) {
     return res.status(400).json({ success: false, message: 'Nama dan komentar wajib diisi.' });
@@ -1195,8 +2347,9 @@ app.post('/api/news/:id/comment', async (req, res) => {
     return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
   }
 
+  const commentId = 'c-' + Date.now();
   const newComment = {
-    id: 'c-' + Date.now(),
+    id: commentId,
     user,
     text,
     time: 'Baru saja'
@@ -1205,7 +2358,73 @@ app.post('/api/news/:id/comment', async (req, res) => {
   article.comments = article.comments || [];
   article.comments.unshift(newComment);
   await saveNewsItemAsync(article);
+
+  // Sinkronkan komentar ini ke feed Gents artikel terkait
+  try {
+    const articleFeed = ensureArticleFeed(article);
+    const feeds = loadFeeds();
+    const parentInList = feeds.find(f => f.id === articleFeed.id);
+    if (parentInList) {
+      parentInList.reply_count = (parentInList.reply_count || 0) + 1;
+    }
+    const replyFeed: FeedItem = {
+      id: commentId,
+      type: 'reply',
+      author: user,
+      author_username: (username || slugify(user) || 'pembaca').toLowerCase(),
+      author_avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+      author_role: 'sahabat',
+      content: text,
+      likes: [],
+      reposts: [],
+      reply_to_id: articleFeed.id,
+      reply_count: 0,
+      created_at: new Date().toISOString(),
+      status: 'active',
+    };
+    feeds.unshift(replyFeed);
+    saveFeeds(feeds);
+  } catch (syncErr) {
+    console.error('Failed syncing article comment to feeds:', syncErr);
+  }
+
   res.json({ success: true, comment: newComment });
+});
+
+// 6b. Repost article ke Gents feed
+app.post('/api/news/:id/repost', async (req, res) => {
+  const { id } = req.params;
+  const { username } = req.body;
+  if (!username) {
+    return res.status(401).json({ success: false, message: 'Harus login untuk repost artikel.' });
+  }
+
+  const articles = await loadNewsAsync();
+  const article = articles.find(a => a.id === id);
+  if (!article) {
+    return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
+  }
+
+  const articleFeed = ensureArticleFeed(article);
+  const feeds = loadFeeds();
+  const target = feeds.find(f => f.id === articleFeed.id);
+  if (!target) {
+    return res.status(404).json({ success: false, message: 'Feed artikel tidak ditemukan.' });
+  }
+
+  target.reposts = target.reposts || [];
+  const rIndex = target.reposts.findIndex(u => u.toLowerCase() === username.toLowerCase());
+  let userReposted = false;
+  if (rIndex === -1) {
+    target.reposts.push(username);
+    userReposted = true;
+  } else {
+    target.reposts.splice(rIndex, 1);
+    userReposted = false;
+  }
+  saveFeeds(feeds);
+
+  res.json({ success: true, repostsCount: target.reposts.length, userReposted, feedId: target.id });
 });
 
 // 7. AI Generate Article (Gemini or simulated fallback)
@@ -1325,35 +2544,533 @@ Kembalikan respon dalam JSON valid:
   }
 });
 
-// Configure Vite & static serving
+// =========================================================================
+// --- GENTSIGHT (KOL MANAGEMENT & 5% REFERRAL SYSTEM) API ROUTES ---
+// =========================================================================
+
+// Helper generate referral code
+function generateReferralCode(name: string): string {
+  const clean = name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6) || 'GENT';
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `${clean}${rand}`;
+}
+
+// 1. Get Gentsight Member Profile (by email or userId)
+app.get('/api/gentsight/profile', (req, res) => {
+  const { email, userId } = req.query;
+  const members = loadGentsightMembers();
+  const member = members.find(m => 
+    (email && m.email.toLowerCase() === String(email).toLowerCase()) ||
+    (userId && m.userId === String(userId))
+  );
+
+  if (!member) {
+    return res.json({ success: true, exists: false, member: null });
+  }
+
+  // Get referred KOLs
+  const referredKols = members.filter(m => m.referredByCode === member.referralCode);
+  
+  // Get commissions for this member
+  const commissions = loadGentsightCommissions().filter(c => c.referrerMemberId === member.id);
+
+  // Get projects for this member
+  const myProjects = loadGentsightProjects().filter(p => p.kolMemberId === member.id);
+
+  res.json({
+    success: true,
+    exists: true,
+    member,
+    stats: {
+      totalReferredCount: referredKols.length,
+      approvedReferredCount: referredKols.filter(m => m.status === 'approved').length,
+      totalReferralEarnings: member.referralEarnings || 0,
+      totalOwnEarnings: member.totalEarnings || 0,
+      totalProjectsCompleted: myProjects.filter(p => p.status === 'completed').length
+    },
+    referredKols: referredKols.map(k => ({
+      id: k.id,
+      name: k.name,
+      instagramHandle: k.instagramHandle,
+      status: k.status,
+      joinedAt: k.joinedAt,
+      totalEarnings: k.totalEarnings || 0
+    })),
+    commissions,
+    projects: myProjects
+  });
+});
+
+// 2. Register / Join Gentsight (Calon KOL)
+app.post('/api/gentsight/register', async (req, res) => {
+  try {
+    const {
+      userId,
+      name,
+      email,
+      avatar,
+      whatsapp,
+      instagramHandle,
+      niche,
+      followersCount,
+      referredByCode
+    } = req.body;
+
+    if (!name || !email || !whatsapp || !instagramHandle) {
+      return res.status(400).json({
+        success: false,
+        message: 'Nama, Email, WhatsApp, dan Akun Instagram wajib diisi.'
+      });
+    }
+
+    const members = loadGentsightMembers();
+
+    // Cek apakah sudah terdaftar
+    const existing = members.find(m => m.email.toLowerCase() === email.toLowerCase());
+    if (existing) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email ini sudah terdaftar di Gentsight.',
+        member: existing
+      });
+    }
+
+    const cleanIg = instagramHandle.replace('@', '').trim();
+    const cleanReferredBy = referredByCode ? String(referredByCode).trim().toUpperCase() : undefined;
+
+    // Cek validitas referrer jika ada
+    let validReferrerCode: string | undefined = undefined;
+    if (cleanReferredBy) {
+      const referrer = members.find(m => m.referralCode === cleanReferredBy);
+      if (referrer) {
+        validReferrerCode = referrer.referralCode;
+      }
+    }
+
+    const newMember: GentsightMember = {
+      id: 'kol-' + Date.now(),
+      userId: userId || ('usr-kol-' + Date.now()),
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
+      avatar: avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+      whatsapp: String(whatsapp).trim(),
+      instagramHandle: '@' + cleanIg,
+      instagramUrl: `https://instagram.com/${cleanIg}`,
+      niche: niche || 'Lifestyle & Creative',
+      followersCount: Number(followersCount) || 0,
+      status: 'pending_verification',
+      joinedAt: new Date().toISOString(),
+      referralCode: generateReferralCode(name),
+      referredByCode: validReferrerCode,
+      totalEarnings: 0,
+      referralEarnings: 0
+    };
+
+    members.unshift(newMember);
+    saveGentsightMembers(members);
+
+    res.json({
+      success: true,
+      message: 'Pendaftaran Gentsight berhasil! Status Anda sedang menunggu verifikasi manual admin.',
+      member: newMember
+    });
+  } catch (err: any) {
+    console.error('Error register Gentsight:', err);
+    res.status(500).json({ success: false, message: 'Terjadi kesalahan sistem: ' + err.message });
+  }
+});
+
+// 3. Admin: Get All Members (Database Kepesertaan)
+app.get('/api/gentsight/admin/members', (req, res) => {
+  const members = loadGentsightMembers();
+  res.json({
+    success: true,
+    data: members,
+    counts: {
+      total: members.length,
+      pending: members.filter(m => m.status === 'pending_verification').length,
+      approved: members.filter(m => m.status === 'approved').length,
+      rejected: members.filter(m => m.status === 'rejected').length
+    }
+  });
+});
+
+// 4. Admin: Verifikasi Kepesertaan (Approve/Reject)
+app.patch('/api/gentsight/admin/members/:id/verify', (req, res) => {
+  const { id } = req.params;
+  const { status, verificationNotes } = req.body; // 'approved' | 'rejected'
+
+  if (!['approved', 'rejected', 'pending_verification', 'suspended'].includes(status)) {
+    return res.status(400).json({ success: false, message: 'Status tidak valid.' });
+  }
+
+  const members = loadGentsightMembers();
+  const idx = members.findIndex(m => m.id === id);
+
+  if (idx === -1) {
+    return res.status(404).json({ success: false, message: 'Anggota tidak ditemukan.' });
+  }
+
+  members[idx].status = status as GentsightMemberStatus;
+  members[idx].verificationNotes = verificationNotes || (status === 'approved' ? 'Telah diverifikasi follow @gentsplatform' : 'Ditolak');
+  if (status === 'approved') {
+    members[idx].approvedAt = new Date().toISOString();
+  }
+
+  saveGentsightMembers(members);
+
+  res.json({
+    success: true,
+    message: `Status anggota berhasil diperbarui menjadi ${status}.`,
+    member: members[idx]
+  });
+});
+
+// 5. Admin: Catat / Buat Proyek KOL & Hitung Komisi 5% Otomatis
+app.post('/api/gentsight/admin/projects', (req, res) => {
+  try {
+    const {
+      title,
+      brand,
+      description,
+      kolMemberId,
+      feeAmount,
+      status
+    } = req.body;
+
+    if (!title || !brand || !kolMemberId || feeAmount === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: 'Judul, Brand, KOL, dan Fee Proyek wajib diisi.'
+      });
+    }
+
+    const members = loadGentsightMembers();
+    const kol = members.find(m => m.id === kolMemberId);
+    if (!kol) {
+      return res.status(404).json({ success: false, message: 'KOL tidak ditemukan di database kepesertaan.' });
+    }
+
+    const parsedFee = Number(feeAmount) || 0;
+    const isCompleted = status === 'completed';
+
+    // Cek pengundang
+    let referrer: GentsightMember | undefined = undefined;
+    let commissionAmount = 0;
+    if (kol.referredByCode) {
+      referrer = members.find(m => m.referralCode === kol.referredByCode);
+      if (referrer) {
+        commissionAmount = Math.round(parsedFee * 0.05); // 5% Komisi
+      }
+    }
+
+    const newProject: GentsightProject = {
+      id: 'prj-' + Date.now(),
+      title: title.trim(),
+      brand: brand.trim(),
+      description: description ? description.trim() : '',
+      kolMemberId: kol.id,
+      kolName: kol.name,
+      kolEmail: kol.email,
+      feeAmount: parsedFee,
+      status: status || 'ongoing',
+      createdAt: new Date().toISOString(),
+      completedAt: isCompleted ? new Date().toISOString() : undefined,
+      referrerMemberId: referrer?.id,
+      referrerName: referrer?.name,
+      referralCommissionAmount: commissionAmount,
+      isCommissionPaid: isCompleted
+    };
+
+    const projects = loadGentsightProjects();
+    projects.unshift(newProject);
+    saveGentsightProjects(projects);
+
+    // Update saldo jika selesai
+    if (isCompleted) {
+      // Update penghasilan talenta
+      kol.totalEarnings = (kol.totalEarnings || 0) + parsedFee;
+      
+      // Catat transaksi komisi & update saldo pengundang jika ada
+      if (referrer && commissionAmount > 0) {
+        referrer.referralEarnings = (referrer.referralEarnings || 0) + commissionAmount;
+        
+        const commissions = loadGentsightCommissions();
+        commissions.unshift({
+          id: 'comm-' + Date.now(),
+          referrerMemberId: referrer.id,
+          referredMemberId: kol.id,
+          referredMemberName: kol.name,
+          projectId: newProject.id,
+          projectTitle: newProject.title,
+          projectFee: parsedFee,
+          commissionRate: 0.05,
+          commissionAmount: commissionAmount,
+          status: 'credited',
+          createdAt: new Date().toISOString()
+        });
+        saveGentsightCommissions(commissions);
+      }
+
+      saveGentsightMembers(members);
+    }
+
+    res.json({
+      success: true,
+      message: 'Proyek berhasil dicatat.',
+      project: newProject,
+      commissionInfo: referrer ? {
+        referrerName: referrer.name,
+        commissionAmount
+      } : null
+    });
+  } catch (err: any) {
+    console.error('Error creating Gentsight project:', err);
+    res.status(500).json({ success: false, message: 'Gagal membuat proyek: ' + err.message });
+  }
+});
+
+// 6. Admin & Member: Get Projects
+app.get('/api/gentsight/projects', (req, res) => {
+  const { kolMemberId } = req.query;
+  const projects = loadGentsightProjects();
+  if (kolMemberId) {
+    return res.json({
+      success: true,
+      data: projects.filter(p => p.kolMemberId === String(kolMemberId))
+    });
+  }
+  res.json({ success: true, data: projects });
+});
+
+// 7. Admin: Selesaikan Proyek yang Sedang Berjalan (Trigger 5% Komisi)
+app.patch('/api/gentsight/admin/projects/:id/complete', (req, res) => {
+  const { id } = req.params;
+  const projects = loadGentsightProjects();
+  const prj = projects.find(p => p.id === id);
+
+  if (!prj) {
+    return res.status(404).json({ success: false, message: 'Proyek tidak ditemukan.' });
+  }
+
+  if (prj.status === 'completed') {
+    return res.status(400).json({ success: false, message: 'Proyek ini sudah berstatus selesai.' });
+  }
+
+  prj.status = 'completed';
+  prj.completedAt = new Date().toISOString();
+  prj.isCommissionPaid = true;
+
+  const members = loadGentsightMembers();
+  const kol = members.find(m => m.id === prj.kolMemberId);
+  if (kol) {
+    kol.totalEarnings = (kol.totalEarnings || 0) + prj.feeAmount;
+    
+    // Cek pengundang
+    if (kol.referredByCode) {
+      const referrer = members.find(m => m.referralCode === kol.referredByCode);
+      if (referrer) {
+        const commission = Math.round(prj.feeAmount * 0.05);
+        prj.referrerMemberId = referrer.id;
+        prj.referrerName = referrer.name;
+        prj.referralCommissionAmount = commission;
+        referrer.referralEarnings = (referrer.referralEarnings || 0) + commission;
+
+        const commissions = loadGentsightCommissions();
+        commissions.unshift({
+          id: 'comm-' + Date.now(),
+          referrerMemberId: referrer.id,
+          referredMemberId: kol.id,
+          referredMemberName: kol.name,
+          projectId: prj.id,
+          projectTitle: prj.title,
+          projectFee: prj.feeAmount,
+          commissionRate: 0.05,
+          commissionAmount: commission,
+          status: 'credited',
+          createdAt: new Date().toISOString()
+        });
+        saveGentsightCommissions(commissions);
+      }
+    }
+    saveGentsightMembers(members);
+  }
+
+  saveGentsightProjects(projects);
+
+  res.json({
+    success: true,
+    message: 'Proyek berhasil diselesaikan dan komisi 5% telah dikreditkan ke pengundang.',
+    project: prj
+  });
+});
+
+// ============================================================
+// Configure Vite & static serving dengan HTTP Cache Headers
+// Berbasis cache perangkat lokal (Cache-Control directives)
+// ============================================================
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3060;
 
-if (isProduction) {
-  const distPath = path.resolve(__dirname, 'public_html');
-  const fallbackDistPath = path.resolve(__dirname, 'dist');
-  const finalPath = fs.existsSync(distPath) ? distPath : fallbackDistPath;
-
-  if (fs.existsSync(finalPath)) {
-    app.use(express.static(finalPath));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) return next();
-      res.sendFile(path.resolve(finalPath, 'index.html'));
-    });
-  }
-} else {
+// Dynamic XML Sitemap untuk Google Search Console (Gents, Gents Platform, Aplikasi Gents & Artikel)
+app.get('/sitemap.xml', async (req, res) => {
   try {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = req.get('host') || 'gnn.web.id';
+    const baseUrl = `${protocol}://${host}`;
+    const today = new Date().toISOString().split('T')[0];
+
+    const staticUrls = [
+      { loc: `${baseUrl}/`, priority: '1.0', changefreq: 'daily' },
+      { loc: `${baseUrl}/#/feeds`, priority: '0.9', changefreq: 'hourly' },
+      { loc: `${baseUrl}/#/gentsight`, priority: '0.8', changefreq: 'weekly' },
+      { loc: `${baseUrl}/#/tentang-kami`, priority: '0.6', changefreq: 'monthly' },
+      { loc: `${baseUrl}/#/hubungi-kami`, priority: '0.6', changefreq: 'monthly' },
+    ];
+
+    const articles = await loadNewsAsync();
+    const published = articles.filter(
+      (a) => !a.status || ['publish', 'published', 'active'].includes(String(a.status).toLowerCase())
+    );
+
+    const articleUrls = published.map((a) => {
+      const username = (a.authorEmail || '').split('@')[0].toLowerCase() || slugify(a.author || 'redaksi');
+      const slug = slugify(a.title || a.id);
+      const lastmod = (a.updatedAt || a.createdAt || today).split('T')[0];
+      return {
+        loc: `${baseUrl}/#/${username}/${slug}`,
+        lastmod,
+        priority: '0.8',
+        changefreq: 'weekly',
+      };
     });
-    app.use(vite.middlewares);
-  } catch (e) {
-    console.warn('Vite dev middleware skipped:', e);
+
+    const allUrls = [...staticUrls, ...articleUrls];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${allUrls
+  .map(
+    (u: any) => `  <url>
+    <loc>${u.loc}</loc>
+    <lastmod>${u.lastmod || today}</lastmod>
+    <changefreq>${u.changefreq}</changefreq>
+    <priority>${u.priority}</priority>
+  </url>`
+  )
+  .join('\n')}
+</urlset>`;
+
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(xml);
+  } catch (err) {
+    console.error('Sitemap generation error:', err);
+    res.status(500).send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>');
   }
+});
+
+// Middleware: tambahkan cache headers ke response API
+app.use('/api/', (req, res, next) => {
+  if (req.method !== 'GET') {
+    // Mutasi: no-store (jangan cache sama sekali)
+    res.setHeader('Cache-Control', 'no-store');
+    return next();
+  }
+
+  // Endpoint yang sering berubah (5 menit stale-while-revalidate)
+  const SHORT_CACHE = ['/api/news', '/api/feeds', '/api/videos', '/api/topics', '/api/gallery'];
+  if (SHORT_CACHE.some((p) => req.path.startsWith(p.replace('/api', '')))) {
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+    res.setHeader('Vary', 'Accept-Encoding');
+  } else {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+  next();
+});
+
+async function startServer() {
+  if (isProduction) {
+    const distPath = path.resolve(__dirname, 'public_html');
+    const fallbackDistPath = path.resolve(__dirname, 'dist');
+    const finalPath = fs.existsSync(distPath) ? distPath : fallbackDistPath;
+
+    if (fs.existsSync(finalPath)) {
+      // Aset statis dengan hash (JS/CSS/fonts/images) — cache 1 tahun
+      app.use('/assets/', express.static(path.join(finalPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+        etag: true,
+        lastModified: true,
+        setHeaders(res, filePath) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.setHeader('Vary', 'Accept-Encoding');
+        },
+      }));
+
+      // Icon/favicon/SW — cache moderat dengan revalidation
+      app.use('/icon/', express.static(path.join(finalPath, 'icon'), {
+        maxAge: '7d',
+        etag: true,
+        setHeaders(res) {
+          res.setHeader('Cache-Control', 'public, max-age=604800, must-revalidate');
+        },
+      }));
+
+      // Service Worker — JANGAN di-cache (harus selalu fresh)
+      app.use('/sw.js', (req, res) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Service-Worker-Allowed', '/');
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.sendFile(path.resolve(finalPath, 'sw.js'));
+      });
+
+      // PWA Manifest — pastikan Content-Type application/manifest+json
+      app.use('/manifest.webmanifest', (req, res) => {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.sendFile(path.resolve(finalPath, 'manifest.webmanifest'));
+      });
+
+      // Fallback: file statis lain
+      app.use(express.static(finalPath, {
+        etag: true,
+        lastModified: true,
+        setHeaders(res, filePath) {
+          // index.html — revalidate selalu (SPA shell)
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+          }
+        },
+      }));
+
+      // SPA catch-all: semua route non-API ke index.html
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) return next();
+        res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+        res.sendFile(path.resolve(finalPath, 'index.html'));
+      });
+    }
+  } else {
+    registerQrisRoutes(app);
+    registerEconomyRoutes(app);
+    // Cek perpanjangan otomatis langganan setiap 1 jam
+    processMonthlyRenewals();
+    setInterval(processMonthlyRenewals, 60 * 60 * 1000);
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } catch (e) {
+      console.warn('Vite dev middleware skipped:', e);
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Good News Nusantara Server listening on http://0.0.0.0:${PORT}`);
+  });
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Good News Nusantara Server listening on http://0.0.0.0:${PORT}`);
-});
+startServer();

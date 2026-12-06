@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { invalidateCache } from '../../utils/localCache';
 import {
   FileText,
   Image as ImageIcon,
@@ -45,13 +46,16 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
   onLogout,
 }) => {
   // Deep-link route hash mapping: #/studio/artikel, #/studio/buat-artikel, #/studio/galeri, etc.
+  const isStudioRole = currentUser.role === 'admin' || currentUser.role === 'reviewer';
+
   const [activeTab, setActiveTab] = useState<StudioTab>(() => {
     const hash = window.location.hash;
+    if (!isStudioRole) return 'pengaturan';
     if (hash.includes('/buat-artikel')) return 'buat-artikel';
     if (hash.includes('/galeri')) return 'galeri';
     if (hash.includes('/video')) return 'video';
     if (hash.includes('/pengguna') && currentUser.role === 'admin') return 'pengguna';
-    if (hash.includes('/pengaturan') && currentUser.role === 'admin') return 'pengaturan';
+    if (hash.includes('/pengaturan')) return 'pengaturan';
     return 'artikel';
   });
 
@@ -60,9 +64,16 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
   const [editingArticleData, setEditingArticleData] = useState<Partial<Article> | null>(null);
 
   const handleTabChange = (tab: StudioTab) => {
-    if ((tab === 'pengguna' || tab === 'pengaturan') && currentUser.role !== 'admin') {
+    if (!isStudioRole && tab !== 'pengaturan') {
+      setActiveTab('pengaturan');
+      window.location.hash = '#/studio/pengaturan';
+      setMobileSidebarOpen(false);
+      return;
+    }
+    if (tab === 'pengguna' && currentUser.role !== 'admin') {
       setActiveTab('artikel');
       window.location.hash = '#/studio/artikel';
+      setMobileSidebarOpen(false);
       return;
     }
     setActiveTab(tab);
@@ -73,16 +84,20 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
   useEffect(() => {
     const handleHashChange = () => {
       const hash = window.location.hash;
+      if (!isStudioRole) {
+        setActiveTab('pengaturan');
+        return;
+      }
       if (hash.includes('/buat-artikel')) setActiveTab('buat-artikel');
       else if (hash.includes('/galeri')) setActiveTab('galeri');
       else if (hash.includes('/video')) setActiveTab('video');
       else if (hash.includes('/pengguna') && currentUser.role === 'admin') setActiveTab('pengguna');
-      else if (hash.includes('/pengaturan') && currentUser.role === 'admin') setActiveTab('pengaturan');
+      else if (hash.includes('/pengaturan')) setActiveTab('pengaturan');
       else setActiveTab('artikel');
     };
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
-  }, [currentUser.role]);
+  }, [currentUser.role, isStudioRole]);
 
   // State data
   const [articles, setArticles] = useState<Article[]>([]);
@@ -95,17 +110,22 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
   const fetchAllData = async () => {
     setLoading(true);
     try {
-      const [artRes, usrRes, galRes, vidRes] = await Promise.all([
-        fetch('/api/news').then((r) => r.json()),
-        fetch('/api/users').then((r) => r.json()),
-        fetch('/api/gallery').then((r) => r.json()),
-        fetch('/api/videos').then((r) => r.json()),
+      const [artRaw, usrRaw, galRaw, vidRaw] = await Promise.all([
+        fetch('/api/news').then(r => r.json()).catch(() => []),
+        fetch('/api/users').then(r => r.json()).catch(() => []),
+        fetch('/api/gallery').then(r => r.json()).catch(() => []),
+        fetch('/api/videos').then(r => r.json()).catch(() => []),
       ]);
 
-      if (artRes.success) setArticles(artRes.data || []);
-      if (usrRes.success) setUsers(usrRes.data || []);
-      if (galRes.success) setGalleryItems(galRes.data || []);
-      if (vidRes.success) setVideoItems(vidRes.data || []);
+      const artList = Array.isArray(artRaw) ? artRaw : (artRaw.data || []);
+      const usrList = Array.isArray(usrRaw) ? usrRaw : (usrRaw.data || []);
+      const galList = Array.isArray(galRaw) ? galRaw : (galRaw.data || []);
+      const vidList = Array.isArray(vidRaw) ? vidRaw : (vidRaw.data || []);
+
+      setArticles(artList);
+      setUsers(usrList);
+      setGalleryItems(galList);
+      setVideoItems(vidList);
     } catch (e) {
       console.error('Failed to load studio data:', e);
     } finally {
@@ -123,7 +143,7 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
     const url = isEdit ? `/api/news/${articleData.id}` : '/api/news';
     const method = isEdit ? 'PUT' : 'POST';
 
-    const res = await fetch(url, {
+    const rawRes = await fetch(url, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -131,74 +151,97 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
         author: articleData.author || currentUser.name,
         authorEmail: articleData.authorEmail || currentUser.email,
       }),
-    }).then((r) => r.json());
+    });
 
-    if (res.success) {
+    const text = await rawRes.text();
+    let res: any = null;
+    try {
+      res = JSON.parse(text);
+    } catch (e) {
+      throw new Error('Respon server tidak valid.');
+    }
+
+    if (res && res.success !== false) {
+      await invalidateCache(['/api/news']);
+      window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
       fetchAllData();
     } else {
-      throw new Error(res.message);
+      throw new Error(res?.message || 'Gagal menyimpan artikel.');
     }
   };
 
   const handleDeleteArticle = async (id: string) => {
-    if (!confirm('Yakin ingin menghapus artikel ini?')) return;
-    const res = await fetch(`/api/news/${id}`, { method: 'DELETE' }).then((r) =>
-      r.json()
-    );
-    if (res.success) fetchAllData();
+    if (!confirm('Yakin ingin menghapus artikel ini? (Komentar terkait juga akan terhapus)')) return;
+    try {
+      const rawRes = await fetch(`/api/news/${id}`, { method: 'DELETE' });
+      const res = await rawRes.json().catch(() => ({ success: true }));
+      if (res && res.success !== false) {
+        await invalidateCache(['/api/news']);
+        window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
+        fetchAllData();
+      }
+    } catch (e) {
+      fetchAllData();
+    }
   };
 
   const handleStatusChange = async (id: string, newStatus: ArticleStatus) => {
-    const res = await fetch(`/api/news/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: newStatus }),
-    }).then((r) => r.json());
-
-    if (res.success) fetchAllData();
+    try {
+      const rawRes = await fetch(`/api/news/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: newStatus }),
+      });
+      const res = await rawRes.json().catch(() => ({ success: true }));
+      if (res && res.success !== false) {
+        await invalidateCache(['/api/news']);
+        window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
+        fetchAllData();
+      }
+    } catch (e) {
+      fetchAllData();
+    }
   };
 
   // Handlers for Gallery
   const handleUploadImage = async (item: Partial<GalleryItem>) => {
-    const res = await fetch('/api/gallery', {
+    const rawRes = await fetch('/api/gallery', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
-    }).then((r) => r.json());
-
-    if (res.success) fetchAllData();
-    else throw new Error(res.message);
+    });
+    const res = await rawRes.json().catch(() => ({ success: true }));
+    if (res && res.success !== false) fetchAllData();
+    else throw new Error(res?.message || 'Gagal mengunggah gambar.');
   };
 
   const handleDeleteGalleryItem = async (id: string) => {
     if (!confirm('Hapus gambar ini dari galeri?')) return;
-    const res = await fetch(`/api/gallery/${id}`, { method: 'DELETE' }).then((r) =>
-      r.json()
-    );
-    if (res.success) fetchAllData();
+    await fetch(`/api/gallery/${id}`, { method: 'DELETE' }).catch(() => {});
+    fetchAllData();
   };
 
   // Handlers for Videos
   const handleAddVideo = async (item: Partial<VideoItem>) => {
-    const res = await fetch('/api/videos', {
+    const rawRes = await fetch('/api/videos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
-    }).then((r) => r.json());
-
-    if (res.success) fetchAllData();
-    else throw new Error(res.message);
+    });
+    const res = await rawRes.json().catch(() => ({ success: true }));
+    if (res && res.success !== false) fetchAllData();
+    else throw new Error(res?.message || 'Gagal menambahkan video.');
   };
 
   const handleUpdateVideo = async (id: string, item: Partial<VideoItem>) => {
-    const res = await fetch(`/api/videos/${id}`, {
+    const rawRes = await fetch(`/api/videos/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
-    }).then((r) => r.json());
-
-    if (res.success) fetchAllData();
-    else throw new Error(res.message);
+    });
+    const res = await rawRes.json().catch(() => ({ success: true }));
+    if (res && res.success !== false) fetchAllData();
+    else throw new Error(res?.message || 'Gagal memperbarui video.');
   };
 
   const handleDeleteVideo = async (id: string) => {
@@ -315,11 +358,12 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
   };
 
   const NAV_ITEMS = [
-    { id: 'artikel', label: 'Artikel', icon: FileText, roleAllowed: ['admin', 'reviewer', 'sahabat'] },
-    { id: 'galeri', label: 'Galeri Foto', icon: ImageIcon, roleAllowed: ['admin', 'reviewer', 'sahabat'] },
-    { id: 'video', label: 'Video YouTube', icon: Video, roleAllowed: ['admin', 'reviewer', 'sahabat'] },
+    { id: 'artikel', label: 'Artikel', icon: FileText, roleAllowed: ['admin', 'reviewer'] },
+    { id: 'galeri', label: 'Galeri Foto', icon: ImageIcon, roleAllowed: ['admin', 'reviewer'] },
+    { id: 'video', label: 'Video YouTube', icon: Video, roleAllowed: ['admin', 'reviewer'] },
+    { id: 'gentsight', label: 'Gentsight KOL', icon: Sparkles, roleAllowed: ['admin', 'reviewer'] },
     { id: 'pengguna', label: 'Pengguna', icon: Users, roleAllowed: ['admin'] },
-    { id: 'pengaturan', label: 'Pengaturan', icon: Sliders, roleAllowed: ['admin'] },
+    { id: 'pengaturan', label: 'Pengaturan', icon: Sliders, roleAllowed: ['admin', 'reviewer', 'sahabat'] },
   ];
 
   return (
@@ -389,7 +433,7 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
           <nav className="p-2 space-y-1 flex-1 overflow-y-auto">
             {!isCollapsed && (
               <div className="px-2 py-1 text-[9px] font-extrabold uppercase tracking-wider text-zinc-400">
-                Menu Utama Studio
+                {isStudioRole ? 'Menu Utama Studio' : 'Menu Pengaturan'}
               </div>
             )}
 
@@ -428,65 +472,45 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
           </nav>
 
           {/* Sidebar Footer: User Info & Actions */}
-          <div className="p-2.5 border-t border-zinc-200 bg-zinc-50/50 space-y-2">
+          <div className="p-3 border-t border-zinc-200 bg-white">
             {!isCollapsed ? (
-              <>
-                {/* Active User Card */}
-                <div className="flex items-center justify-between bg-white p-2.5 rounded-xl border border-zinc-200 shadow-2xs">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-full bg-red-100 text-red-700 font-extrabold flex items-center justify-center text-xs shrink-0 border border-red-200 shadow-2xs">
-                      {currentUser.name.charAt(0).toUpperCase()}
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-zinc-900 truncate">{currentUser.name}</p>
-                      <span className="text-[10px] font-bold capitalize text-red-600 bg-red-50 px-2 py-0.5 rounded border border-red-100 inline-block mt-0.5">
-                        {currentUser.role === 'admin'
-                          ? 'Admin Utama'
-                          : currentUser.role === 'reviewer'
-                          ? 'Reviuwer / Editor'
-                          : 'Sahabat Penulis'}
-                      </span>
-                    </div>
-                  </div>
+              /* 1 Row: avatar + name/role | logout icon */
+              <div className="flex items-center gap-2.5 bg-zinc-50 border border-zinc-200 px-3 py-2.5 rounded-xl">
+                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-red-500 to-red-700 text-white font-extrabold flex items-center justify-center text-sm shrink-0 shadow ring-2 ring-red-200">
+                  {currentUser.name.charAt(0).toUpperCase()}
                 </div>
-
-                {/* Bottom Buttons */}
-                <div className="flex items-center gap-1.5 pt-0.5">
-                  <button
-                    onClick={onBackToPortal}
-                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-bold flex items-center justify-center gap-1 shadow-2xs transition cursor-pointer"
-                    title="Kembali ke Portal Publik"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" /> Portal Publik
-                  </button>
-                  <button
-                    onClick={onLogout}
-                    className="p-1.5 rounded-lg bg-white border border-zinc-200 hover:bg-red-50 text-zinc-500 hover:text-red-600 transition cursor-pointer shadow-2xs"
-                    title="Keluar Studio"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                  </button>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-extrabold text-zinc-900 truncate leading-tight">{currentUser.name}</p>
+                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full inline-block mt-0.5 ${
+                    currentUser.role === 'admin'
+                      ? 'bg-red-100 text-red-700'
+                      : currentUser.role === 'reviewer'
+                      ? 'bg-blue-100 text-blue-700'
+                      : 'bg-zinc-200 text-zinc-600'
+                  }`}>
+                    {currentUser.role === 'admin' ? 'Admin Utama' : currentUser.role === 'reviewer' ? 'Editor' : 'Sahabat'}
+                  </span>
                 </div>
-              </>
+                <button
+                  onClick={onLogout}
+                  className="p-1.5 rounded-lg hover:bg-red-50 text-zinc-400 hover:text-red-600 transition cursor-pointer shrink-0"
+                  title="Keluar Studio"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
             ) : (
-              /* Collapsed Footer (Icon Only) */
+              /* Collapsed: avatar + logout stacked */
               <div className="flex flex-col items-center gap-2 py-1">
                 <div
-                  className="w-8 h-8 rounded-full bg-red-100 text-red-700 font-extrabold flex items-center justify-center text-xs border border-red-200 cursor-pointer"
+                  className="w-8 h-8 rounded-full bg-gradient-to-br from-red-500 to-red-700 text-white font-extrabold flex items-center justify-center text-sm shadow ring-2 ring-red-200 cursor-default"
                   title={`${currentUser.name} (${currentUser.role})`}
                 >
                   {currentUser.name.charAt(0).toUpperCase()}
                 </div>
                 <button
-                  onClick={onBackToPortal}
-                  className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white transition cursor-pointer"
-                  title="Kembali ke Portal Publik"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <button
                   onClick={onLogout}
-                  className="p-2 rounded-lg bg-white border border-zinc-200 hover:bg-red-50 text-zinc-500 hover:text-red-600 transition cursor-pointer"
+                  className="p-2 rounded-lg hover:bg-red-50 text-zinc-400 hover:text-red-600 transition cursor-pointer"
                   title="Keluar Studio"
                 >
                   <LogOut className="w-4 h-4" />
@@ -494,6 +518,7 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
               </div>
             )}
           </div>
+
         </div>
       </aside>
 
@@ -586,7 +611,7 @@ export const StudioDashboard: React.FC<StudioDashboardProps> = ({
                 />
               )}
 
-              {activeTab === 'pengaturan' && currentUser.role === 'admin' && (
+              {activeTab === 'pengaturan' && (
                 <SettingsManager
                   currentUser={currentUser}
                   onBackup={handleBackup}

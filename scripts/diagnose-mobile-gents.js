@@ -1,0 +1,11 @@
+const ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1';
+const res = await fetch('https://gents.my.id/gents', { headers: { 'User-Agent': ua } });
+const text = await res.text();
+const base64Matches = text.match(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/g) || [];
+const totalBase64Bytes = base64Matches.reduce((a, b) => a + b.length, 0);
+const cardCount = (text.match(/gent-card/g) || []).length;
+console.log('Total length:', text.length);
+console.log('gent-card count:', cardCount);
+console.log('Base64 images count:', base64Matches.length, 'Total base64 bytes:', totalBase64Bytes);
+console.log('Has Fatal error:', text.includes('Fatal error'));
+console.log('Has Parse error:', text.includes('Parse error'));

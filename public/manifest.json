@@ -1,0 +1,22 @@
+{
+  "name": "gents. a social-news platform",
+  "short_name": "gents",
+  "description": "a social-news platform",
+  "start_url": "/gents",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#CC0000",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/logo_gents/logogents_bw.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg"
+    },
+    {
+      "src": "/logo_gents/logogents_bw.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg"
+    }
+  ]
+}

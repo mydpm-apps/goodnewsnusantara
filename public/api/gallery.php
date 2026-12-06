@@ -54,9 +54,10 @@ try {
     }
 } catch (\Throwable $e) {
     http_response_code(500);
+    error_log("Gallery API error: " . $e->getMessage());
     echo json_encode([
         "success" => false,
-        "message" => "Terjadi kesalahan pada server: " . $e->getMessage()
+        "message" => "Terjadi kesalahan pada pemrosesan permintaan galeri."
     ]);
     exit();
 }

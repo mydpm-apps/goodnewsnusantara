@@ -95,6 +95,10 @@ try {
                 $a['authorEmail'] = $a['author_email'] ?? '';
                 $a['timeAgo'] = $a['time_ago'] ?? 'Baru saja';
                 $a['imageCredit'] = $a['image_credit'] ?? '';
+                $a['coverPosition'] = $a['cover_position'] ?? '50% 50%';
+                $a['coverZoom'] = floatval($a['cover_zoom'] ?? 1);
+                $a['coverOffsetX'] = floatval($a['cover_offset_x'] ?? 0);
+                $a['coverOffsetY'] = floatval($a['cover_offset_y'] ?? 0);
                 if (empty($a['image']) || strlen(trim($a['image'])) < 5) {
                     $a['image'] = 'https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?auto=format&fit=crop&w=1200&q=80';
                 }
@@ -211,6 +215,10 @@ try {
                     $id
                 ]);
 
+                if (strtolower($data['status'] ?? 'publish') === 'publish') {
+                    try { syncArticleToFeeds($id, $db); } catch (Exception $eS) {}
+                }
+
                 echo json_encode(["success" => true, "message" => "Artikel berhasil diperbarui.", "data" => $data]);
                 exit();
             }
@@ -255,10 +263,80 @@ try {
             $data['status'] ?? 'publish'
         ]);
 
+        if (strtolower($data['status'] ?? 'publish') === 'publish') {
+            try { syncArticleToFeeds($newId, $db); } catch (Exception $eS) {}
+        }
+
         $data['id'] = $newId;
         $data['likes'] = 0;
         $data['views'] = 0;
         $data['comments'] = [];
+
+        // Auto post ke Feeds jika status artikel adalah publish
+        $artStatus = $data['status'] ?? 'publish';
+        if ($artStatus === 'publish') {
+            try {
+                // Ensure feeds table exists with required columns
+                $db->exec("CREATE TABLE IF NOT EXISTS `feeds` (
+                    `id` VARCHAR(100) PRIMARY KEY,
+                    `type` VARCHAR(20) DEFAULT 'gent',
+                    `content` TEXT NOT NULL,
+                    `topic_id` VARCHAR(100) DEFAULT '',
+                    `topic_name` VARCHAR(100) DEFAULT '',
+                    `article_id` VARCHAR(100) DEFAULT NULL,
+                    `article_title` VARCHAR(255) DEFAULT NULL,
+                    `article_image` LONGTEXT DEFAULT NULL,
+                    `article_category` VARCHAR(100) DEFAULT NULL,
+                    `article_url` VARCHAR(255) DEFAULT NULL,
+                    `author_id` VARCHAR(100) NOT NULL,
+                    `author` VARCHAR(150) NOT NULL,
+                    `author_username` VARCHAR(100) NOT NULL,
+                    `author_avatar` TEXT DEFAULT NULL,
+                    `likes` LONGTEXT DEFAULT NULL,
+                    `reposts` LONGTEXT DEFAULT NULL,
+                    `reply_count` INT DEFAULT 0,
+                    `reply_to_id` VARCHAR(100) DEFAULT NULL,
+                    `status` VARCHAR(50) DEFAULT 'active',
+                    `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+                )");
+
+                $authorName = $data['author'] ?? 'Redaksi GNN';
+                $authorEmail = $data['authorEmail'] ?? '';
+                $authorUser = !empty($authorEmail) ? strtolower(explode('@', $authorEmail)[0]) : 'redaksi';
+                
+                // Cek user avatar jika ada di DB
+                $userAvatar = '';
+                $stUser = $db->prepare("SELECT id, avatar, username FROM users WHERE email = ? OR username = ? LIMIT 1");
+                $stUser->execute([$authorEmail, $authorUser]);
+                $userRow = $stUser->fetch();
+                if ($userRow) {
+                    $userAvatar = $userRow['avatar'] ?? '';
+                    if (!empty($userRow['username'])) $authorUser = $userRow['username'];
+                }
+
+                $feedPostId = 'gent-art-' . time() . '-' . rand(100, 999);
+                $cleanCat = strtolower(preg_replace('/[^a-zA-Z0-9_-]/', '-', $category));
+                $cleanTitle = strtolower(preg_replace('/[^a-zA-Z0-9_-]/', '-', $title));
+                $articleUrl = '/' . $cleanCat . '/' . $cleanTitle;
+
+                $stFeed = $db->prepare("INSERT INTO feeds (id, type, content, topic_name, article_id, article_title, article_image, article_category, article_url, author_id, author, author_username, author_avatar, likes, reposts, reply_count, status, created_at) VALUES (?, 'article', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', 0, 'active', ?)");
+                $stFeed->execute([
+                    $feedPostId,
+                    'Mempublikasikan artikel baru: "' . $title . '"',
+                    $category,
+                    $newId,
+                    $title,
+                    $data['image'] ?? '',
+                    $category,
+                    $articleUrl,
+                    $userRow['id'] ?? ('usr-' . time()),
+                    $authorName,
+                    $authorUser,
+                    $userAvatar,
+                    gmdate('Y-m-d H:i:s')
+                ]);
+            } catch (\Exception $fe) {}
+        }
 
         echo json_encode(["success" => true, "data" => $data]);
         exit();
@@ -287,6 +365,10 @@ try {
             $data['status'] ?? 'publish',
             $id
         ]);
+
+        if (strtolower($data['status'] ?? 'publish') === 'publish') {
+            try { syncArticleToFeeds($id, $db); } catch (Exception $eS) {}
+        }
 
         echo json_encode(["success" => true, "message" => "Artikel berhasil diperbarui.", "data" => $data]);
         exit();

@@ -653,7 +653,7 @@ export const ArticlesManager: React.FC<ArticlesManagerProps> = ({
                         <img
                           src={editingArticle.image}
                           alt="Cover Preview"
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-cover" style={{ objectPosition: editingArticle.coverPosition || "center" }}
                         />
                         <button
                           type="button"
@@ -992,14 +992,20 @@ export const ArticlesManager: React.FC<ArticlesManagerProps> = ({
           initialCredit={editingArticle.imageCredit || ''}
           initialAspect={cropperAspect}
           onClose={() => setIsCropperOpen(false)}
-          onCropComplete={(croppedUrl, captionVal, creditVal) => {
+          initialPosition={editingArticle.coverPosition || '50% 50%'}
+          initialZoom={editingArticle.coverZoom || 1}
+          onCropComplete={(fullUrl, captionVal, creditVal, meta) => {
             setEditingArticle((prev) =>
               prev
                 ? {
                     ...prev,
-                    image: croppedUrl,
+                    image: fullUrl,
                     caption: captionVal,
                     imageCredit: creditVal,
+                    coverPosition: meta.position,
+                    coverZoom: meta.zoom,
+                    coverOffsetX: meta.offsetX,
+                    coverOffsetY: meta.offsetY,
                   }
                 : null
             );

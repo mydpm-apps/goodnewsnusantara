@@ -2,7 +2,7 @@
 /**
  * Good News Nusantara - Cover Image Endpoint
  * Serves cover images for articles (including base64 decoded binaries)
- * Optimized for Social Media Crawlers (WhatsApp, Facebook, Twitter, Threads, Instagram)
+ * Optimized for Social Media Crawlers (WhatsApp, Facebook, Twitter, Threads, Telegram)
  */
 
 require_once __DIR__ . '/config.php';
@@ -50,6 +50,21 @@ if (file_exists($cachedJpg)) {
     readfile($cachedPng);
     exit();
 } elseif (file_exists($cachedWebp)) {
+    // If WebP, check if GD can convert it on the fly to JPG for maximum WhatsApp & social preview compatibility
+    if (function_exists('imagecreatefromwebp') && function_exists('imagejpeg')) {
+        $im = @imagecreatefromwebp($cachedWebp);
+        if ($im) {
+            @imagejpeg($im, $cachedJpg, 88);
+            imagedestroy($im);
+            if (file_exists($cachedJpg)) {
+                header("Content-Type: image/jpeg");
+                header("Cache-Control: public, max-age=604800");
+                header("Content-Length: " . filesize($cachedJpg));
+                readfile($cachedJpg);
+                exit();
+            }
+        }
+    }
     header("Content-Type: image/webp");
     header("Cache-Control: public, max-age=604800");
     header("Content-Length: " . filesize($cachedWebp));
@@ -90,9 +105,27 @@ try {
         $binary = base64_decode($m[2]);
 
         if (!empty($binary)) {
-            // Save to disk cache for ultra fast subsequent requests
+            // Save original binary to disk cache
             $targetExt = ($ext === 'jpeg') ? 'jpg' : $ext;
             @file_put_contents($cacheDir . '/' . $safeFileId . '.' . $targetExt, $binary);
+
+            // If WebP, convert to JPEG for instant social preview compatibility
+            if ($ext === 'webp') {
+                if (function_exists('imagecreatefromstring') && function_exists('imagejpeg')) {
+                    $im = @imagecreatefromstring($binary);
+                    if ($im) {
+                        @imagejpeg($im, $cachedJpg, 88);
+                        imagedestroy($im);
+                        if (file_exists($cachedJpg)) {
+                            header("Content-Type: image/jpeg");
+                            header("Cache-Control: public, max-age=604800");
+                            header("Content-Length: " . filesize($cachedJpg));
+                            readfile($cachedJpg);
+                            exit();
+                        }
+                    }
+                }
+            }
 
             header("Content-Type: image/" . $ext);
             header("Cache-Control: public, max-age=604800");

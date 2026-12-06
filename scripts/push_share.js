@@ -1,0 +1,64 @@
+import https from 'https';
+import fs from 'fs';
+
+const CP_USER = 'gents';
+const CP_PASS = 'Fadhil12052003*';
+const CP_HOST = 'cpanel.shodns.in';
+const CP_PORT = 2083;
+
+async function uploadFile(localPath, remoteDir, remoteFileName) {
+    console.log(`Uploading ${remoteFileName} to ${remoteDir}...`);
+    const content = fs.readFileSync(localPath);
+    const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
+
+    const pre = Buffer.from(
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="dir"\r\n\r\n${remoteDir}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file-0"; filename="${remoteFileName}"\r\n` +
+        `Content-Type: application/octet-stream\r\n\r\n`
+    );
+    const post = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const payload = Buffer.concat([pre, content, post]);
+
+    return new Promise((resolve, reject) => {
+        const req = https.request({
+            hostname: CP_HOST,
+            port: CP_PORT,
+            path: '/execute/Fileman/upload_files',
+            method: 'POST',
+            headers: {
+                'Authorization': 'Basic ' + Buffer.from(CP_USER + ':' + CP_PASS).toString('base64'),
+                'Content-Type': 'multipart/form-data; boundary=' + boundary,
+                'Content-Length': payload.length
+            },
+            rejectUnauthorized: false
+        }, (res) => {
+            let resData = '';
+            res.on('data', chunk => resData += chunk);
+            res.on('end', () => {
+                try {
+                    const json = JSON.parse(resData);
+                    if (json.status === 1) {
+                        console.log(`  OK: ${remoteFileName} uploaded successfully`);
+                        resolve();
+                    } else {
+                        console.error(`  FAIL: ${remoteFileName}:`, json.errors || resData);
+                        reject(new Error(resData));
+                    }
+                } catch(e) {
+                    console.error(`  PARSE FAIL: ${remoteFileName}:`, resData.slice(0, 300));
+                    reject(e);
+                }
+            });
+        });
+
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
+uploadFile('public/api/share.php', '/home/gents/public_html/api', 'share.php')
+    .then(() => console.log('share.php uploaded!'))
+    .catch(err => console.error(err));

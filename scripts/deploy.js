@@ -29,9 +29,9 @@ function loadEnv() {
 
 loadEnv();
 
-const HOST = process.env.CPANEL_HOST || 'karya.kreasi.org';
-const USER = process.env.CPANEL_USER || 'goodnews';
-const TOKEN = process.env.CPANEL_TOKEN || 'GL15BN4U6TRLQKLL987BAHC0WYSS99VB';
+const HOST = process.env.CPANEL_HOST || 'cpanel.shodns.in';
+const USER = process.env.CPANEL_USER || '';
+const TOKEN = process.env.CPANEL_TOKEN || '';
 
 console.log('🚀 Memulai Deployment Otomatis ke cPanel via API...');
 console.log(`📌 Server Target: ${HOST} (User: ${USER})`);

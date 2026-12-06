@@ -2,31 +2,39 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-    <meta http-equiv="Pragma" content="no-cache" />
-    <meta http-equiv="Expires" content="0" />
+
+    <!-- ============================================================ -->
+    <!-- HTTP Cache — Gunakan cache perangkat lokal (bukan no-cache)  -->
+    <!-- Aset statis di-cache lama; HTML di-revalidate setiap request -->
+    <!-- ============================================================ -->
+    <!-- HTML halaman utama: revalidate (SPA shell jarang berubah) -->
+    <meta http-equiv="Cache-Control" content="public, max-age=0, must-revalidate" />
+
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Good News Nusantara | Jadi Tahu Indonesia</title>
+    <title>Good News Nusantara — Portal Kabar Baik Indonesia</title>
 
     <!-- Google Search & Verification -->
     <meta name="google-site-verification" content="google347822a2c05e18bd" />
     <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
-    <meta name="author" content="Redaksi Good News Nusantara" />
+    <meta name="author" content="Good News Nusantara" />
     <link rel="canonical" href="https://gnn.web.id/" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="sitemap" type="application/xml" title="Sitemap" href="/sitemap.xml" />
 
     <!-- SEO Description & Strategic Keywords -->
-    <meta name="description" content="Good News Nusantara - Berita Positif Nusantara &amp; Jadi Tahu Indonesia. Media informasi kabar baik terpercaya, inovasi lokal anak bangsa, prestasi, kisah inspiratif, budaya, pariwisata, dan potensi kekayaan Indonesia demi membangun optimisme bangsa." />
-    <meta name="keywords" content="Good News Nusantara, GNN Indonesia, Berita Positif Nusantara, Kabar Baik Indonesia, Kabar baik daerah Indonesia, Inovasi lokal anak bangsa, Prestasi Indonesia terbaru, Kisah inspiratif Nusantara, Pembangunan daerah positif, Kabar baik dari pelosok negeri, Jadi Tahu Indonesia, Optimisme bangsa Indonesia, Media informasi positif Indonesia, Kabar inspiratif pemuda, Potensi dan kekayaan Indonesia, Budaya dan pariwisata Nusantara, Karya anak bangsa inspiratif, Teknologi dan sains lokal Indonesia, UMKM dan ekonomi kreatif Indonesia, Seni dan tradisi Nusantara" />
+    <meta name="description" content="Good News Nusantara (GNN) adalah portal kabar baik, artikel inspiratif, dan inovasi lokal anak bangsa Indonesia." />
+    <meta name="keywords" content="Good News Nusantara, GNN Indonesia, Berita Positif Nusantara, Kabar Baik Indonesia, Inovasi Lokal, Inspirasi Indonesia" />
 
     <!-- Favicon -->
-    <link rel="icon" type="image/png" href="/icon/favicon.png" />
-    <link rel="apple-touch-icon" href="/icon/favicon.png" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="shortcut icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/favicon.png" />
     <meta name="theme-color" content="#CC0000" />
 
     <!-- Open Graph / WhatsApp / Facebook Meta Tags (Thumbnail Link Sharing) -->
     <meta property="og:site_name" content="Good News Nusantara" />
-    <meta property="og:title" content="Good News Nusantara | Jadi Tahu Indonesia" />
-    <meta property="og:description" content="Good News Nusantara - Berita Positif Nusantara &amp; Jadi Tahu Indonesia. Portal informasi independen kabar baik, inovasi lokal anak bangsa, kisah inspiratif, budaya, dan prestasi nusantara." />
+    <meta property="og:title" content="Good News Nusantara — Portal Kabar Baik Indonesia" />
+    <meta property="og:description" content="Good News Nusantara (GNN) — Portal kabar baik, artikel inspiratif, dan karya anak bangsa." />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://gnn.web.id/" />
     <meta property="og:image" content="https://gnn.web.id/icon/og-image.png" />
@@ -39,8 +47,8 @@
     <!-- Twitter Card Meta Tags -->
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:site" content="@gnn_id" />
-    <meta name="twitter:title" content="Good News Nusantara | Jadi Tahu Indonesia" />
-    <meta name="twitter:description" content="Good News Nusantara - Berita Positif Nusantara &amp; Jadi Tahu Indonesia. Portal informasi kabar baik, inovasi pemuda, budaya, dan prestasi nusantara." />
+    <meta name="twitter:title" content="Good News Nusantara — Portal Kabar Baik Indonesia" />
+    <meta name="twitter:description" content="Good News Nusantara — Portal kabar baik, artikel inspiratif, dan inovasi anak bangsa." />
     <meta name="twitter:image" content="https://gnn.web.id/icon/og-image.png" />
 
     <!-- Schema.org JSON-LD Structured Data for Search Engines -->
@@ -52,9 +60,9 @@
           "@type": "WebSite",
           "@id": "https://gnn.web.id/#website",
           "url": "https://gnn.web.id/",
-          "name": "Good News Nusantara | Jadi Tahu Indonesia",
-          "alternateName": ["GNN", "Good News Nusantara", "GNN Indonesia"],
-          "description": "Good News Nusantara - Berita Positif Nusantara & Jadi Tahu Indonesia.",
+          "name": "Good News Nusantara",
+          "alternateName": ["GNN", "Good News Nusantara"],
+          "description": "Good News Nusantara (GNN) adalah portal kabar baik dan berita positif Indonesia.",
           "inLanguage": "id-ID",
           "potentialAction": {
             "@type": "SearchAction",
@@ -66,10 +74,11 @@
           "@type": "NewsMediaOrganization",
           "@id": "https://gnn.web.id/#organization",
           "name": "Good News Nusantara",
+          "alternateName": ["GNN", "Good News Nusantara"],
           "url": "https://gnn.web.id/",
           "logo": {
             "@type": "ImageObject",
-            "url": "https://gnn.web.id/icon/logow.png"
+            "url": "https://gnn.web.id/favicon.png"
           },
           "slogan": "Jadi Tahu Indonesia"
         }
@@ -77,14 +86,111 @@
     }
     </script>
 
-    <!-- Fonts & Scripts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800;900&family=Playfair+Display:ital,wght@0,600;0,700;0,800;0,900;1,700&family=Merriweather:wght@700;900&family=Chivo+Mono:wght@400;700&display=swap" rel="stylesheet">
+    <!-- ============================================================ -->
+    <!-- PERFORMANCE: Preconnect & DNS-prefetch                       -->
+    <!-- Koneksi ke domain eksternal dibuka lebih awal                -->
+    <!-- ============================================================ -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="dns-prefetch" href="https://bqzcgwpyjanuvaqivpeo.supabase.co" />
+    <link rel="dns-prefetch" href="https://images.unsplash.com" />
+
+    <!-- ============================================================ -->
+    <!-- FONTS: display=swap agar teks tampil cepat sebelum font load -->
+    <!-- ============================================================ -->
+    <link
+      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800;900&family=Playfair+Display:ital,wght@0,600;0,700;0,800;0,900;1,700&family=Merriweather:wght@700;900&family=Chivo+Mono:wght@400;700&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <!-- Noscript fallback untuk font -->
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800;900&family=Playfair+Display:ital,wght@0,600;0,700;0,800;0,900;1,700&family=Merriweather:wght@700;900&family=Chivo+Mono:wght@400;700&display=swap" rel="stylesheet" />
+    </noscript>
+
+    <!-- Google Sign-In (defer agar tidak blokir rendering) -->
     <script src="https://accounts.google.com/gsi/client" async defer></script>
+
+    <!-- ============================================================ -->
+    <!-- SKELETON SCREEN: Tampilkan loading placeholder instan        -->
+    <!-- Menghilangkan blank screen saat JS belum selesai load        -->
+    <!-- ============================================================ -->
+    <style>
+      /* Skeleton screen agar tidak ada layar putih kosong */
+      #gnn-splash {
+        position: fixed; inset: 0;
+        display: flex; flex-direction: column;
+        align-items: center; justify-content: center;
+        background: #fff; z-index: 9999;
+        font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+        transition: opacity 0.3s ease;
+      }
+      #gnn-splash.dark { background: #09090b; }
+      #gnn-splash.hidden { opacity: 0; pointer-events: none; }
+      .gnn-splash-logo {
+        width: 60px; height: 60px;
+        background: #CC0000; border-radius: 12px;
+        display: flex; align-items: center; justify-content: center;
+        margin-bottom: 16px;
+        font-weight: 900; font-size: 24px; color: white;
+        letter-spacing: -1px;
+      }
+      .gnn-splash-bar {
+        width: 120px; height: 4px;
+        background: #f0f0f0; border-radius: 2px; overflow: hidden;
+        margin-top: 8px;
+      }
+      .gnn-splash-bar-inner {
+        height: 100%; background: #CC0000; border-radius: 2px;
+        animation: gnn-loading 1.2s ease-in-out infinite;
+        width: 40%;
+      }
+      @keyframes gnn-loading {
+        0%   { transform: translateX(-100%); }
+        100% { transform: translateX(350%); }
+      }
+      .gnn-splash-text {
+        font-size: 11px; color: #999; margin-top: 10px;
+        letter-spacing: 0.5px;
+      }
+    </style>
   </head>
   <body class="bg-white text-zinc-900 antialiased font-sans">
+
+    <!-- Splash screen instan (tampil sebelum React mount) -->
+    <div id="gnn-splash">
+      <div class="gnn-splash-logo">GNN</div>
+      <div class="gnn-splash-bar">
+        <div class="gnn-splash-bar-inner"></div>
+      </div>
+      <div class="gnn-splash-text">Good News Nusantara</div>
+    </div>
+
+    <script>
+      // Terapkan dark mode dari localStorage SEBELUM React render
+      // Mencegah FOUC (flash of unstyled content)
+      (function() {
+        try {
+          var theme = localStorage.getItem('gnfi_theme');
+          if (theme === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.getElementById('gnn-splash').classList.add('dark');
+          }
+        } catch(e) {}
+      })();
+    </script>
+
     <div id="root"></div>
+    <noscript>
+      <main style="max-width:720px;margin:40px auto;padding:16px;font-family:sans-serif">
+        <h1>Good News Nusantara — Portal Kabar Baik Indonesia</h1>
+        <p>
+          <strong>Good News Nusantara (GNN)</strong> adalah portal kabar baik, artikel inspiratif,
+          dan inovasi lokal anak bangsa Indonesia.
+        </p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
+import { fetchWithCache, invalidateCache, CACHE_TTL } from './utils/localCache';
 import {
   Search,
   Flame,
@@ -36,15 +37,27 @@ import {
   AtSign,
   Twitter,
   Instagram,
-  Facebook
+  Facebook,
+  Sparkles,
+  Repeat2,
+  MessageCircle
 } from 'lucide-react';
-import html2canvas from 'html2canvas';
-import { toPng } from 'html-to-image';
 import { GnfiLogo } from './components/GnfiLogo';
-import { StudioDashboard } from './components/studio/StudioDashboard';
-import { SahabatRegisterModal } from './components/studio/SahabatRegisterModal';
-import { StaticPages, StaticPageType } from './components/StaticPages';
+import type { StaticPageType } from './components/StaticPages';
 import { User, Role, VideoItem } from './types/studio';
+
+// Lazy-loaded heavy components (code splitting agar initial load super ringan)
+const StudioDashboard = lazy(() => import('./components/studio/StudioDashboard').then((m) => ({ default: m.StudioDashboard })));
+const SettingsManager = lazy(() => import('./components/studio/SettingsManager').then((m) => ({ default: m.SettingsManager })));
+const SahabatRegisterModal = lazy(() => import('./components/studio/SahabatRegisterModal').then((m) => ({ default: m.SahabatRegisterModal })));
+const StaticPages = lazy(() => import('./components/StaticPages').then((m) => ({ default: m.StaticPages })));
+const PwaInstallPrompt = lazy(() => import('./components/PwaInstallPrompt').then((m) => ({ default: m.PwaInstallPrompt })));
+
+const LazyFallback = (
+  <div className="flex items-center justify-center py-20">
+    <div className="w-7 h-7 border-3 border-red-600 border-t-transparent rounded-full animate-spin" />
+  </div>
+);
 
 // Article model
 export interface Article {
@@ -67,6 +80,10 @@ export interface Article {
   location: string;
   keywords?: string[];
   imageCredit?: string;
+  coverPosition?: string;
+  coverZoom?: number;
+  coverOffsetX?: number;
+  coverOffsetY?: number;
   likes: number;
   views: number;
   comments: { id: string; user: string; text: string; time: string }[];
@@ -90,6 +107,9 @@ export const getAuthorUsername = (art: Article) => {
 };
 
 export default function App() {
+  const [economyModal, setEconomyModal] = useState<
+    null | 'menu' | 'wallet' | 'gift' | 'creator' | 'subscriptions' | 'admin'
+  >(null);
   const [studioUser, setStudioUser] = useState<{ email: string; name: string } | null>(() => {
     try {
       const saved = localStorage.getItem('studio_user');
@@ -99,12 +119,31 @@ export default function App() {
     }
   });
 
-  const [activeTab, setActiveTab] = useState<'home' | 'category' | 'detail' | 'story' | 'cms' | 'tv' | 'loginStudio' | 'author' | 'static'>(() => {
+  const [activeTab, setActiveTab] = useState<'home' | 'feeds' | 'feedDetail' | 'category' | 'detail' | 'story' | 'cms' | 'tv' | 'loginStudio' | 'author' | 'static' | 'pengaturan'>(() => {
     try {
       const hash = typeof window !== 'undefined' ? window.location.hash : '';
+      const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+      if (hash.startsWith('#/pengaturan') || pathname === '/pengaturan') {
+        const saved = typeof window !== 'undefined' ? localStorage.getItem('studio_user') : null;
+        return saved ? 'pengaturan' : 'loginStudio';
+      }
       if (hash.startsWith('#/studio')) {
         const saved = typeof window !== 'undefined' ? localStorage.getItem('studio_user') : null;
         return saved ? 'cms' : 'loginStudio';
+      }
+      if (hash.startsWith('#/feeds/')) {
+        return 'feedDetail';
+      }
+      if (hash.startsWith('#/feeds')) {
+        return 'feeds';
+      }
+      // Khusus akses awal dari HP / mobile otomatis langsung mengarah ke Feeds
+      if (typeof window !== 'undefined') {
+        const isMobile = window.innerWidth < 1024 || /Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+        if ((!hash || hash === '#/' || hash === '#/home') && isMobile) {
+          window.location.hash = '#/feeds';
+          return 'feeds';
+        }
       }
     } catch (e) {}
     return 'home';
@@ -113,6 +152,16 @@ export default function App() {
   const [staticPageType, setStaticPageType] = useState<StaticPageType>('about');
 
   const [selectedAuthor, setSelectedAuthor] = useState<{ name: string; username: string; email: string } | null>(null);
+  const [selectedFeedId, setSelectedFeedId] = useState<string>(() => {
+    try {
+      const h = typeof window !== 'undefined' ? window.location.hash : '';
+      if (h.startsWith('#/feeds/')) {
+        return h.replace(/^#\/feeds\//, '').split('/')[0] || '';
+      }
+    } catch {}
+    return '';
+  });
+  const [selectedFeedItem, setSelectedFeedItem] = useState<any>(null);
 
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -126,14 +175,33 @@ export default function App() {
   });
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [visibleCount, setVisibleCount] = useState<number>(12);
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [detailArticle, setDetailArticle] = useState<Article | null>(null);
+  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>([]);
+  const [trendingTopics, setTrendingTopics] = useState<string[]>([]);
+  const [liveSchedule, setLiveSchedule] = useState<{ time: string; program: string; host: string; isLive: boolean }[]>([]);
 
-  // Persist dark mode and apply class on document
+  // Persist dark mode and apply dynamic SEO title + description
   useEffect(() => {
-    if (detailArticle) {
-      document.title = `${detailArticle.title} - Good News Nusantara | Jadi Tahu Indonesia`;
-    } else {
-      document.title = "Good News Nusantara | Jadi Tahu Indonesia";
+    let pageTitle = 'Good News Nusantara — Portal Kabar Baik Indonesia';
+    let pageDesc =
+      'Good News Nusantara (GNN) adalah portal kabar baik, artikel inspiratif, dan berita positif Indonesia.';
+
+    if (activeTab === 'detail' && detailArticle) {
+      pageTitle = `${detailArticle.title} | Good News Nusantara`;
+      const plain = (detailArticle.content || '').replace(/<[^>]*>?/gm, '').trim();
+      if (plain) pageDesc = plain.slice(0, 155);
+    } else if (activeTab === 'feeds' || activeTab === 'feedDetail') {
+      pageTitle = 'Feeds — Good News Nusantara';
     }
+
+    document.title = pageTitle;
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) {
+      metaDesc.setAttribute('content', pageDesc);
+    }
+
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
       localStorage.setItem('gnfi_theme', 'dark');
@@ -141,13 +209,7 @@ export default function App() {
       document.documentElement.classList.remove('dark');
       localStorage.setItem('gnfi_theme', 'light');
     }
-  }, [isDarkMode, detailArticle]);
-  const [articles, setArticles] = useState<Article[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [detailArticle, setDetailArticle] = useState<Article | null>(null);
-  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>([]);
-  const [trendingTopics, setTrendingTopics] = useState<string[]>([]);
-  const [liveSchedule, setLiveSchedule] = useState<{ time: string; program: string; host: string; isLive: boolean }[]>([]);
+  }, [isDarkMode, detailArticle, activeTab]);
   
   // Mobile drawer
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
@@ -158,6 +220,35 @@ export default function App() {
   const [commentText, setCommentText] = useState<string>('');
   const [submittingComment, setSubmittingComment] = useState<boolean>(false);
   const [copySuccess, setCopySuccess] = useState<boolean>(false);
+  const [articleReposted, setArticleReposted] = useState<boolean>(false);
+  const [articleRepostCount, setArticleRepostCount] = useState<number>(0);
+  const [repostingArticle, setRepostingArticle] = useState<boolean>(false);
+  const [showShareGentModal, setShowShareGentModal] = useState<boolean>(false);
+  const [shareGentMessage, setShareGentMessage] = useState<string>('');
+  const [sharingToGent, setSharingToGent] = useState<boolean>(false);
+  const [shareGentSuccess, setShareGentSuccess] = useState<boolean>(false);
+  const articleCommentsRef = useRef<HTMLDivElement>(null);
+
+  // Sinkronkan status & jumlah repost saat membuka Detail Artikel
+  useEffect(() => {
+    setArticleReposted(false);
+    setArticleRepostCount(0);
+    if (!detailArticle?.id) return;
+    fetch(`/api/feeds?article_id=${encodeURIComponent(detailArticle.id)}`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res.success && Array.isArray(res.data) && res.data.length > 0) {
+          const artFeed = res.data[0];
+          const reposts: string[] = artFeed.reposts || [];
+          setArticleRepostCount(reposts.length);
+          if (studioUser) {
+            const uname = ((studioUser as any).username || studioUser.email.split('@')[0]).toLowerCase();
+            setArticleReposted(reposts.some((u) => u.toLowerCase() === uname));
+          }
+        }
+      })
+      .catch(() => {});
+  }, [detailArticle?.id, studioUser]);
 
   // Story & Social Card Render Creator State
   const [storyArticle, setStoryArticle] = useState<Article | null>(null);
@@ -198,8 +289,9 @@ export default function App() {
 
   const fetchVideos = async () => {
     try {
-      const res = await fetch('/api/videos').then((r) => r.json());
-      if (res.success && res.data && res.data.length > 0) {
+      // Gunakan local device cache (IndexedDB) untuk videos
+      const res = await fetchWithCache<any>('/api/videos', CACHE_TTL.videos);
+      if (res && res.success && res.data && res.data.length > 0) {
         setVideos(res.data);
         setActiveVideo(res.data[0]);
       } else {
@@ -285,8 +377,25 @@ export default function App() {
     }
   };
 
-  // Fetch initial data
+  // Fetch initial data + sembunyikan splash screen setelah data siap
   useEffect(() => {
+    // Sembunyikan splash screen setelah komponen mount
+    const splash = document.getElementById('gnn-splash');
+    if (splash) {
+      splash.classList.add('hidden');
+      setTimeout(() => splash.remove(), 350);
+    }
+
+    // Jika di HP langsung membuka Feeds/Detail Gents, prioritaskan render Feeds dulu
+    // agar tidak terjadi waterfall dengan /api/news dan /api/videos
+    if (activeTab === 'feeds' || activeTab === 'feedDetail') {
+      const timer = setTimeout(() => {
+        fetchArticles();
+        fetchVideos();
+      }, 150);
+      return () => clearTimeout(timer);
+    }
+
     fetchArticles();
     fetchVideos();
   }, []);
@@ -299,12 +408,30 @@ export default function App() {
     const handleHash = () => {
       const rawHash = window.location.hash;
       if (!rawHash || rawHash === '#/' || rawHash === '#/home') {
-        setActiveTab('home');
+        const isMobile = window.innerWidth < 1024 || /Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+        if (isMobile) {
+          window.location.hash = '#/feeds';
+          setActiveTab('feeds');
+        } else {
+          setActiveTab('home');
+        }
         return;
       }
 
       const cleanHash = rawHash.replace(/^#\//, '');
       const parts = cleanHash.split('/');
+
+      if (parts[0] === 'feeds') {
+        if (parts[1]) {
+          setSelectedFeedId(parts[1]);
+          setActiveTab('feedDetail');
+        } else {
+          setSelectedFeedId('');
+          setSelectedFeedItem(null);
+          setActiveTab('feeds');
+        }
+        return;
+      }
 
       if (parts[0] === 'tentang-kami' || parts[0] === 'about') {
         setStaticPageType('about');
@@ -364,6 +491,14 @@ export default function App() {
         setActiveTab('tv');
         return;
       }
+      if (parts[0] === 'pengaturan') {
+        if (!studioUser) {
+          setActiveTab('loginStudio');
+        } else {
+          setActiveTab('pengaturan');
+        }
+        return;
+      }
       if (parts[0] === 'studio') {
         if (!studioUser) {
           setActiveTab('loginStudio');
@@ -405,6 +540,28 @@ export default function App() {
           setActiveTab('story');
           return;
         }
+      }
+
+      if (parts[0] === 'profil' && parts[1]) {
+        // Link Profil Penulis: /#/profil/:username
+        const username = parts[1].toLowerCase();
+        const authorArticles = articles.filter(
+          (a) =>
+            (a.authorEmail && a.authorEmail.split('@')[0].toLowerCase() === username) ||
+            slugify(a.author) === username ||
+            a.author.toLowerCase().includes(username)
+        );
+        if (authorArticles.length > 0) {
+          setSelectedAuthor({
+            name: authorArticles[0].author,
+            username,
+            email: authorArticles[0].authorEmail || `${username}@gnn.id`,
+          });
+          setActiveTab('author');
+        } else {
+          setActiveTab('home');
+        }
+        return;
       }
 
       if (parts.length === 1 && parts[0]) {
@@ -479,15 +636,19 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const fetchArticles = async () => {
+  const fetchArticles = async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const res = await fetch('/api/news');
-      const data = await res.json();
-      if (data.success && Array.isArray(data.data) && data.data.length > 0) {
+      if (forceRefresh) {
+        // Hapus cache agar fetch ulang dari server
+        await invalidateCache(['/api/news']);
+      }
+      // Gunakan local device cache (IndexedDB) — instant jika ada cache
+      const data = await fetchWithCache<any>('/api/news', CACHE_TTL.articles);
+      if (data && data.success && Array.isArray(data.data) && data.data.length > 0) {
         // Filter published articles for public readers (case-insensitive)
-        const publishedOnly = data.data.filter((a: any) => 
-          !a.status || 
+        const publishedOnly = data.data.filter((a: any) =>
+          !a.status ||
           ['publish', 'published', 'active'].includes(String(a.status).toLowerCase())
         );
         const finalArticles = publishedOnly.length > 0 ? publishedOnly : data.data;
@@ -506,11 +667,22 @@ export default function App() {
     }
   };
 
-  // Like handler
+  // Like handler (Requires Login)
   const handleLike = async (id: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    if (!studioUser) {
+      setActiveTab('loginStudio');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const currentUsername = (studioUser as any).username || studioUser.email.split('@')[0].toLowerCase();
     try {
-      const res = await fetch(`/api/news/${id}/like`, { method: 'POST' });
+      const res = await fetch(`/api/news/${id}/like`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: currentUsername }),
+      });
       const data = await res.json();
       if (data.success) {
         setArticles(prev => prev.map(a => a.id === id ? { ...a, likes: data.likes } : a));
@@ -523,17 +695,25 @@ export default function App() {
     }
   };
 
-  // Comment submission
+  // Comment submission (1 data sync dengan Gents artikel)
   const handleCommentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detailArticle || !commentName.trim() || !commentText.trim()) return;
+    const effectiveName = (studioUser?.name || commentName).trim();
+    const effectiveUsername = studioUser
+      ? ((studioUser as any).username || studioUser.email.split('@')[0]).toLowerCase()
+      : slugify(effectiveName);
+    if (!detailArticle || !effectiveName || !commentText.trim()) return;
 
     setSubmittingComment(true);
     try {
       const res = await fetch(`/api/news/${detailArticle.id}/comment`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user: commentName, text: commentText }),
+        body: JSON.stringify({
+          user: effectiveName,
+          username: effectiveUsername,
+          text: commentText.trim(),
+        }),
       });
       const data = await res.json();
       if (data.success) {
@@ -541,11 +721,94 @@ export default function App() {
         setDetailArticle({ ...detailArticle, comments: updated });
         setArticles(prev => prev.map(a => a.id === detailArticle.id ? { ...a, comments: updated } : a));
         setCommentText('');
+        await invalidateCache(['/api/news']);
+        window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
       }
     } catch (err) {
       console.error(err);
     } finally {
       setSubmittingComment(false);
+    }
+  };
+
+  // Repost artikel ke Gents Feed
+  const handleRepostArticle = async (articleId: string) => {
+    if (!studioUser) {
+      setActiveTab('loginStudio');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    const currentUsername = ((studioUser as any).username || studioUser.email.split('@')[0]).toLowerCase();
+    setRepostingArticle(true);
+    try {
+      const res = await fetch(`/api/news/${articleId}/repost`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: currentUsername }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setArticleReposted(!!data.userReposted);
+        setArticleRepostCount(data.repostsCount ?? 0);
+        window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
+      }
+    } catch (err) {
+      console.error('Gagal repost artikel:', err);
+    } finally {
+      setRepostingArticle(false);
+    }
+  };
+
+  // Bagikan artikel ke Gents Message (Feeds)
+  const handleShareToGent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailArticle) return;
+    if (!studioUser) {
+      setShowShareGentModal(false);
+      setActiveTab('loginStudio');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const currentUsername = ((studioUser as any).username || studioUser.email.split('@')[0]).toLowerCase();
+    const authorUsername = getAuthorUsername(detailArticle);
+    const articleSlug = slugify(detailArticle.title);
+    const articleUrl = `/#/${authorUsername}/${articleSlug}`;
+
+    setSharingToGent(true);
+    try {
+      const res = await fetch('/api/feeds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'article',
+          author: studioUser.name || currentUsername,
+          author_username: currentUsername,
+          author_avatar:
+            (studioUser as any).avatar ||
+            'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+          author_role: (studioUser as any).role || 'sahabat',
+          content: shareGentMessage.trim() || `Membagikan artikel: "${detailArticle.title}"`,
+          topic_name: detailArticle.category,
+          article_id: detailArticle.id,
+          article_title: detailArticle.title,
+          article_image: detailArticle.image,
+          article_category: detailArticle.category,
+          article_url: articleUrl,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setShareGentMessage('');
+        setShowShareGentModal(false);
+        setShareGentSuccess(true);
+        setTimeout(() => setShareGentSuccess(false), 3000);
+        window.dispatchEvent(new CustomEvent('gnn:feeds-updated'));
+      }
+    } catch (err) {
+      console.error('Gagal membagikan ke Gents:', err);
+    } finally {
+      setSharingToGent(false);
     }
   };
 
@@ -565,7 +828,7 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Navigate to author profile with /#/:username format
+  // Navigate to author profile with /#/profil/:username format
   const openAuthorProfile = (artOrName: Article | string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     let name = '';
@@ -579,7 +842,7 @@ export default function App() {
     }
     setSelectedAuthor({ name, username, email: `${username}@gnn.id` });
     setActiveTab('author');
-    window.location.hash = `#/${username}`;
+    window.location.hash = `#/profil/${username}`;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -611,7 +874,8 @@ export default function App() {
 
       await new Promise((res) => setTimeout(res, 150));
 
-      // 3. Render using native browser SVG foreignObject renderer (html-to-image)
+      // 3. Render using native browser SVG foreignObject renderer (html-to-image, dynamic import)
+      const { toPng } = await import('html-to-image');
       const dataUrl = await toPng(targetEl, {
         pixelRatio: 3,
         cacheBust: true,
@@ -625,6 +889,7 @@ export default function App() {
     } catch (err) {
       console.error('html-to-image export error, trying html2canvas fallback:', err);
       try {
+        const { default: html2canvas } = await import('html2canvas');
         const canvas = await html2canvas(targetEl, {
           scale: 3,
           useCORS: true,
@@ -917,6 +1182,21 @@ export default function App() {
     }
   };
 
+  // Full-page view for Pengaturan Pengguna (/pengaturan or #/pengaturan)
+  if (activeTab === 'pengaturan' && studioUser) {
+    return (
+      <Suspense fallback={<div className="min-h-screen flex items-center justify-center bg-zinc-50 text-zinc-500 text-xs font-bold">Memuat Pengaturan...</div>}>
+        <SettingsManager
+          currentUser={studioUser as User}
+          onBackToPortal={() => {
+            window.location.hash = '#/';
+            setActiveTab('home');
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   // Full-page view for Studio Redaksi (without public portal header & footer)
   if (activeTab === 'cms' || activeTab === 'loginStudio') {
     if (!studioUser) {
@@ -1142,22 +1422,27 @@ export default function App() {
             </div>
           </div>
 
-          <SahabatRegisterModal
-            isOpen={showRegisterModal}
-            onClose={() => setShowRegisterModal(false)}
-            onSuccessRegister={(newUser) => {
-              setStudioUser(newUser);
-              localStorage.setItem('studio_user', JSON.stringify(newUser));
-              setActiveTab('cms');
-            }}
-          />
+          {showRegisterModal && (
+            <Suspense fallback={null}>
+              <SahabatRegisterModal
+                isOpen={showRegisterModal}
+                onClose={() => setShowRegisterModal(false)}
+                onSuccessRegister={(newUser) => {
+                  setStudioUser(newUser);
+                  localStorage.setItem('studio_user', JSON.stringify(newUser));
+                  setActiveTab('cms');
+                }}
+              />
+            </Suspense>
+          )}
         </div>
       );
     }
 
     return (
       <div className={`min-h-screen font-sans transition-colors duration-200 ${isDarkMode ? 'dark bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900'}`}>
-        <StudioDashboard
+        <Suspense fallback={LazyFallback}>
+          <StudioDashboard
           currentUser={{
             id: (studioUser as any)?.id || 'usr-current',
             username: (studioUser as any)?.username || 'admin',
@@ -1191,6 +1476,7 @@ export default function App() {
             window.location.hash = '#/studio';
           }}
         />
+        </Suspense>
       </div>
     );
   }
@@ -1221,6 +1507,29 @@ export default function App() {
 
           {/* Center: Top Navigation Links with Subcategory Dropdowns (Desktop) */}
           <nav className="hidden lg:flex items-center gap-5 xl:gap-7 flex-1 pl-2 xl:pl-4">
+            {/* Nav Feeds (Posisinya di paling awal) */}
+            <div className="relative py-2">
+              <button
+                onClick={() => {
+                  setActiveTab('feeds');
+                  window.location.hash = '#/feeds';
+                  setSearchQuery('');
+                }}
+                className={`text-[15px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  activeTab === 'feeds'
+                    ? 'text-[#E64A19]'
+                    : isDarkMode
+                    ? 'text-zinc-200 hover:text-[#E64A19]'
+                    : 'text-zinc-900 hover:text-[#E64A19]'
+                }`}
+              >
+                <span>Feeds</span>
+                {activeTab === 'feeds' && (
+                  <span className="absolute -bottom-0.5 left-0 right-0 h-[3px] bg-[#E64A19] rounded-full" />
+                )}
+              </button>
+            </div>
+
             {CATEGORY_NAV_ITEMS.map((item) => {
               const isActive = selectedCategory === item.name || (item.subcategories && item.subcategories.includes(selectedCategory));
               return (
@@ -1384,6 +1693,25 @@ export default function App() {
 
             {/* Top Nav Sections on Mobile */}
             <div>
+              <div className="font-bold text-xs text-zinc-400 uppercase tracking-wider mb-2">Navigasi Utama</div>
+              <div className="mb-3">
+                <button
+                  onClick={() => {
+                    setActiveTab('feeds');
+                    window.location.hash = '#/feeds';
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-2 cursor-pointer ${
+                    activeTab === 'feeds'
+                      ? 'bg-orange-50 border-[#E64A19] text-[#E64A19] dark:bg-orange-950/40'
+                      : 'border-zinc-200 dark:border-zinc-800'
+                  }`}
+                >
+                  <span className="w-2 h-2 rounded-full bg-[#E64A19] animate-pulse"></span>
+                  <span>Feeds (Media Sosial)</span>
+                </button>
+              </div>
+
               <div className="font-bold text-xs text-zinc-400 uppercase tracking-wider mb-2">Kategori Utama</div>
               <div className="space-y-2">
                 {CATEGORY_NAV_ITEMS.map((item) => {
@@ -1530,6 +1858,8 @@ export default function App() {
           </div>
         )}
 
+
+
         {/* ==================== VIEW 1: HOME PORTAL ==================== */}
         {!loading && activeTab === 'home' && (
           <div className="space-y-10">
@@ -1548,6 +1878,7 @@ export default function App() {
                     <img
                       src={featuredArticle.image}
                       alt={featuredArticle.title}
+                      style={{ objectPosition: featuredArticle.coverPosition || '50% 50%' }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-out"
                     />
 
@@ -1627,6 +1958,7 @@ export default function App() {
                           <img
                             src={art.image}
                             alt=""
+                            style={{ objectPosition: art.coverPosition || '50% 50%' }}
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                           />
                         </div>
@@ -2003,7 +2335,7 @@ export default function App() {
               {/* ==================== 3. BAR TOMBOL AKSI (TANPA GARIS OUTLINE BORDER, SANGAT RAPI) ==================== */}
               <div className="flex flex-wrap items-center justify-between gap-3 py-1 text-xs">
                 
-                {/* Left group: 1. Icon Like & 2. Icon Render */}
+                {/* Left group: 1. Like, 2. Komentar, 3. Repost, 4. Bagikan ke Gents Message, 5. Render */}
                 <div className="flex flex-wrap items-center gap-2">
                   {/* 1. Icon Like */}
                   <button
@@ -2015,7 +2347,50 @@ export default function App() {
                     <span>Suka ({detailArticle.likes})</span>
                   </button>
 
-                  {/* 2. Icon Render */}
+                  {/* 2. Icon Komentar */}
+                  <button
+                    onClick={() => articleCommentsRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-zinc-100 dark:bg-zinc-800/90 hover:bg-orange-50 dark:hover:bg-orange-950/40 text-zinc-800 dark:text-zinc-200 hover:text-[#E64A19] rounded-xl text-xs font-bold transition-all cursor-pointer"
+                    title="Lihat & Tulis Komentar"
+                  >
+                    <MessageCircle className="w-4 h-4 text-[#E64A19]" />
+                    <span>Komentar ({detailArticle.comments?.length || 0})</span>
+                  </button>
+
+                  {/* 3. Icon Repost */}
+                  <button
+                    onClick={() => handleRepostArticle(detailArticle.id)}
+                    disabled={repostingArticle}
+                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
+                      articleReposted
+                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-zinc-100 dark:bg-zinc-800/90 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-zinc-800 dark:text-zinc-200 hover:text-emerald-600'
+                    }`}
+                    title="Repost ke Feeds"
+                  >
+                    <Repeat2 className="w-4 h-4" />
+                    <span>Repost{articleRepostCount > 0 ? ` (${articleRepostCount})` : ''}</span>
+                  </button>
+
+                  {/* 4. Bagikan ke Feeds */}
+                  <button
+                    onClick={() => {
+                      if (!studioUser) {
+                        setActiveTab('loginStudio');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                        return;
+                      }
+                      setShareGentMessage(`Baca kabar baik ini: "${detailArticle.title}"`);
+                      setShowShareGentModal(true);
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-[#E64A19] hover:bg-[#d04215] text-white rounded-xl text-xs font-bold transition-all shadow-sm cursor-pointer"
+                    title="Bagikan Artikel ke Feeds"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>{shareGentSuccess ? 'Dibagikan ke Feeds!' : 'Bagikan ke Feeds'}</span>
+                  </button>
+
+                  {/* 5. Icon Render */}
                   <button
                     onClick={() => selectArticleForStory(detailArticle)}
                     className="flex items-center gap-1.5 px-3.5 py-2 bg-[#CC0000] hover:bg-[#990000] text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer"
@@ -2146,6 +2521,7 @@ export default function App() {
                 <img
                   src={detailArticle.image}
                   alt={detailArticle.title}
+                  style={{ objectPosition: detailArticle.coverPosition || '50% 50%' }}
                   className="w-full h-full object-cover"
                 />
               </div>
@@ -2174,6 +2550,147 @@ export default function App() {
                 />
               );
             })()}
+
+            {/* ==================== 6. SEKSI KOMENTAR ARTIKEL (TERHUBUNG 1 DATA DENGAN GENTS) ==================== */}
+            <div
+              ref={articleCommentsRef}
+              className="mt-10 pt-8 border-t border-zinc-200 dark:border-zinc-800 space-y-5"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-extrabold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                  <MessageSquare className="w-5 h-5 text-[#E64A19]" />
+                  <span>Komentar Pembaca ({detailArticle.comments?.length || 0})</span>
+                </h3>
+                <span className="text-[11px] font-medium text-zinc-400">
+                  Terhubung dengan Feeds
+                </span>
+              </div>
+
+              {/* Form Tulis Komentar */}
+              <form
+                onSubmit={handleCommentSubmit}
+                className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 space-y-3"
+              >
+                {!studioUser && (
+                  <input
+                    type="text"
+                    placeholder="Nama Anda..."
+                    value={commentName}
+                    onChange={(e) => setCommentName(e.target.value)}
+                    required
+                    className="w-full text-xs sm:text-sm rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 focus:outline-none focus:border-[#E64A19]"
+                  />
+                )}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    placeholder={
+                      studioUser
+                        ? `Tulis komentar sebagai ${studioUser.name}...`
+                        : 'Tulis komentar positif Anda...'
+                    }
+                    value={commentText}
+                    onChange={(e) => setCommentText(e.target.value)}
+                    required
+                    className="flex-1 text-xs sm:text-sm rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2.5 focus:outline-none focus:border-[#E64A19]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingComment || !commentText.trim()}
+                    className="px-5 py-2.5 bg-[#E64A19] hover:bg-[#d04215] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{submittingComment ? 'Mengirim...' : 'Kirim Komentar'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Daftar Komentar */}
+              <div className="space-y-3">
+                {!detailArticle.comments || detailArticle.comments.length === 0 ? (
+                  <p className="text-xs text-zinc-400 italic py-4 text-center">
+                    Belum ada komentar. Jadilah yang pertama berkomentar!
+                  </p>
+                ) : (
+                  detailArticle.comments.map((c) => (
+                    <div
+                      key={c.id}
+                      className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 space-y-1"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold text-zinc-900 dark:text-zinc-100">{c.user}</span>
+                        <span className="text-[11px] text-zinc-400">{c.time}</span>
+                      </div>
+                      <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed whitespace-pre-line">
+                        {c.text}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Modal Bagikan ke Gents Message */}
+            {showShareGentModal && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+                <div className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-5 shadow-2xl space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-black text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                      <Send className="w-4 h-4 text-[#E64A19]" />
+                      <span>Bagikan ke Feeds</span>
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => setShowShareGentModal(false)}
+                      className="p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleShareToGent} className="space-y-3">
+                    <textarea
+                      rows={3}
+                      value={shareGentMessage}
+                      onChange={(e) => setShareGentMessage(e.target.value)}
+                      placeholder="Tambahkan pesan atau opini Anda tentang artikel ini..."
+                      className="w-full text-xs sm:text-sm rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 p-3 focus:outline-none focus:border-[#E64A19]"
+                    />
+                    <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-800/50 flex items-center gap-3">
+                      <img
+                        src={detailArticle.image}
+                        alt={detailArticle.title}
+                        className="w-14 h-14 rounded-lg object-cover shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <span className="text-[10px] font-bold text-[#CC0000] uppercase">
+                          {detailArticle.category}
+                        </span>
+                        <p className="text-xs font-bold text-zinc-900 dark:text-zinc-100 line-clamp-2">
+                          {detailArticle.title}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowShareGentModal(false)}
+                        className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-bold text-zinc-600 dark:text-zinc-300 cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={sharingToGent}
+                        className="px-5 py-2 rounded-xl bg-[#E64A19] hover:bg-[#d04215] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {sharingToGent ? 'Membagikan...' : 'Kirim ke Feeds'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
 
             {/* Back Button */}
             <div className="pt-8 text-center border-t border-zinc-200 dark:border-zinc-800">
@@ -2464,83 +2981,7 @@ export default function App() {
 
 
 
-        {/* ==================== VIEW: PROFIL PENULIS / SAHABAT ==================== */}
-        {!loading && activeTab === 'author' && selectedAuthor && (
-          <div className="max-w-5xl mx-auto space-y-8 py-6">
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 sm:p-8 shadow-xl flex flex-col sm:flex-row items-center gap-6">
-              <img
-                src="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80"
-                alt={selectedAuthor.name}
-                className="w-24 h-24 rounded-full object-cover border-4 border-[#E64A19] shadow-md"
-              />
-              <div className="space-y-2 text-center sm:text-left">
-                <span className="px-3 py-1 rounded-full text-xs font-bold bg-orange-100 text-[#E64A19] dark:bg-orange-950/60 dark:text-orange-400">
-                  Sahabat Penulis GNN
-                </span>
-                <h1 className="text-2xl font-black text-zinc-900 dark:text-zinc-100">
-                  {selectedAuthor.name}
-                </h1>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono">
-                  URL Profil Penulis: <strong className="text-zinc-800 dark:text-zinc-200">http://localhost:3060/#/{selectedAuthor.username}</strong>
-                </p>
-                <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed max-w-xl">
-                  Kontributor aktif Good News Nusantara yang konsisten membagikan karya tulis inspiratif, analisis positif, dan kabar baik seputar Indonesia.
-                </p>
-              </div>
-            </div>
 
-            {/* List of articles written by author */}
-            <div className="space-y-4">
-              <h2 className="text-lg font-black text-zinc-900 dark:text-zinc-100 uppercase tracking-tight border-b-2 border-[#E64A19] pb-2">
-                Daftar Artikel Karya {selectedAuthor.name}
-              </h2>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {articles
-                  .filter(
-                    (a) =>
-                      (a.authorEmail && a.authorEmail.split('@')[0].toLowerCase() === selectedAuthor.username) ||
-                      slugify(a.author) === selectedAuthor.username ||
-                      a.author.toLowerCase().includes(selectedAuthor.name.toLowerCase())
-                  )
-                  .map((art) => (
-                    <div
-                      key={art.id}
-                      onClick={() => openDetail(art)}
-                      className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden shadow-sm hover:shadow-md transition cursor-pointer group flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="aspect-video relative overflow-hidden bg-zinc-100 dark:bg-zinc-800">
-                          <img
-                            src={art.image}
-                            alt={art.title}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                          />
-                          <span className="absolute top-3 left-3 bg-[#E64A19] text-white text-[10px] font-bold px-2 py-0.5 rounded">
-                            {art.category}
-                          </span>
-                        </div>
-                        <div className="p-4 space-y-2">
-                          <h3 className="font-bold text-base text-zinc-900 dark:text-zinc-100 group-hover:text-[#E64A19] transition leading-snug">
-                            {art.title}
-                          </h3>
-                          <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
-                            {art.content.replace(/<[^>]*>?/gm, '')}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="p-4 pt-0 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between border-t border-zinc-100 dark:border-zinc-800/80 mt-2">
-                        <span>{art.date}</span>
-                        <span className="text-[#E64A19] font-bold font-mono">
-                          /{getAuthorUsername(art)}/{slugify(art.title)}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* ==================== VIEW 5: GNN TV YOUTUBE PORTAL ==================== */}
         {!loading && activeTab === 'tv' && (
@@ -2811,27 +3252,29 @@ export default function App() {
 
         {/* STATIC OFFICIAL PAGES (About Us, Contact, Terms, Privacy, Guidelines) */}
         {!loading && activeTab === 'static' && (
-          <StaticPages
-            pageType={staticPageType}
-            onBackToHome={() => {
-              setActiveTab('home');
-              window.location.hash = '#/';
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            onNavigateToPage={(type) => {
-              setStaticPageType(type);
-              const slugMap: Record<StaticPageType, string> = {
-                about: 'tentang-kami',
-                contact: 'hubungi-kami',
-                terms: 'aturan-layanan',
-                privacy: 'kebijakan-privasi',
-                'guidelines-media': 'pedoman-media-siber',
-                'guidelines-user': 'panduan-pengguna'
-              };
-              window.location.hash = `#/${slugMap[type]}`;
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-          />
+          <Suspense fallback={LazyFallback}>
+            <StaticPages
+              pageType={staticPageType}
+              onBackToHome={() => {
+                setActiveTab('home');
+                window.location.hash = '#/';
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onNavigateToPage={(type) => {
+                setStaticPageType(type);
+                const slugMap: Record<StaticPageType, string> = {
+                  about: 'tentang-kami',
+                  contact: 'hubungi-kami',
+                  terms: 'aturan-layanan',
+                  privacy: 'kebijakan-privasi',
+                  'guidelines-media': 'pedoman-media-siber',
+                  'guidelines-user': 'panduan-pengguna'
+                };
+                window.location.hash = `#/${slugMap[type]}`;
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+          </Suspense>
         )}
 
       </main>
@@ -2970,14 +3413,93 @@ export default function App() {
       )}
 
       {/* Global Sahabat Registration Modal */}
-      <SahabatRegisterModal
-        isOpen={showRegisterModal}
-        onClose={() => setShowRegisterModal(false)}
-        onSuccessRegister={(newUser) => {
-          setStudioUser(newUser);
-          localStorage.setItem('studio_user', JSON.stringify(newUser));
-          setActiveTab('cms');
-        }}
+      {showRegisterModal && (
+        <Suspense fallback={null}>
+          <SahabatRegisterModal
+            isOpen={showRegisterModal}
+            onClose={() => setShowRegisterModal(false)}
+            onSuccessRegister={(newUser) => {
+              setStudioUser(newUser);
+              localStorage.setItem('studio_user', JSON.stringify(newUser));
+              setActiveTab('cms');
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Pop-up Install PWA (otomatis tersembunyi jika sudah terinstall) */}
+      <Suspense fallback={null}>
+        <PwaInstallPrompt isDarkMode={isDarkMode} />
+      </Suspense>
+
+      {/* Akses Cepat Dompet, Gift, & Langganan */}
+      <div className="fixed bottom-20 right-4 z-30 flex flex-col items-end gap-2">
+        {economyModal === 'menu' && (
+          <div className="w-52 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-2 space-y-1 text-xs font-semibold">
+            <button
+              onClick={() => setEconomyModal('wallet')}
+              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+            >
+              Dompet & Beli Poin
+            </button>
+            <button
+              onClick={() => setEconomyModal('gift')}
+              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+            >
+              Kirim Gift Poin
+            </button>
+            <button
+              onClick={() => setEconomyModal('creator')}
+              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+            >
+              Paket Langganan Kreator
+            </button>
+            <button
+              onClick={() => setEconomyModal('subscriptions')}
+              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200"
+            >
+              Riwayat Langganan
+            </button>
+            <button
+              onClick={() => setEconomyModal('admin')}
+              className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-600 dark:text-amber-400"
+            >
+              Admin: Verifikasi Top-Up
+            </button>
+          </div>
+        )}
+        <button
+          onClick={() => setEconomyModal(economyModal === 'menu' ? null : 'menu')}
+          className="px-4 py-2.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-lg transition"
+        >
+          Dompet & Gift
+        </button>
+      </div>
+
+      <WalletTopupModal
+        isOpen={economyModal === 'wallet'}
+        userId={(studioUser as any)?.id || studioUser?.email || 'guest-user'}
+        onClose={() => setEconomyModal(null)}
+      />
+      <GiftModal
+        isOpen={economyModal === 'gift'}
+        senderId={(studioUser as any)?.id || studioUser?.email || 'guest-user'}
+        creatorId="gnn-creator"
+        onClose={() => setEconomyModal(null)}
+      />
+      <CreatorPlanModal
+        isOpen={economyModal === 'creator'}
+        creatorId={(studioUser as any)?.id || studioUser?.email || 'gnn-creator'}
+        onClose={() => setEconomyModal(null)}
+      />
+      <SubscriptionHistoryModal
+        isOpen={economyModal === 'subscriptions'}
+        userId={(studioUser as any)?.id || studioUser?.email || 'guest-user'}
+        onClose={() => setEconomyModal(null)}
+      />
+      <AdminTopupPanel
+        isOpen={economyModal === 'admin'}
+        onClose={() => setEconomyModal(null)}
       />
 
     </div>
