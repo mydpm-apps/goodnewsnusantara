@@ -3263,7 +3263,8 @@ export default function App() {
                   terms: 'aturan-layanan',
                   privacy: 'kebijakan-privasi',
                   'guidelines-media': 'pedoman-media-siber',
-                  'guidelines-user': 'panduan-pengguna'
+                  'guidelines-user': 'panduan-pengguna',
+                  careers: 'karier'
                 };
                 window.location.hash = `#/${slugMap[type]}`;
                 window.scrollTo({ top: 0, behavior: 'smooth' });

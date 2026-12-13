@@ -6,8 +6,6 @@ import dotenv from 'dotenv';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { registerQrisRoutes } from './server/qris/routes.js';
-import { registerEconomyRoutes } from './server/economy/routes.js';
-import { processMonthlyRenewals } from './server/economy/economyStore.js';
 
 dotenv.config();
 
@@ -1235,19 +1233,25 @@ app.get('/api/news', async (req, res) => {
 
     const queryString = params.toString();
     const gentsUrl = `https://gents.my.id/api/articles_all.php${queryString ? `?${queryString}` : ''}`;
-    const response = await fetch(gentsUrl);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+    const response = await fetch(gentsUrl, { signal: AbortSignal.timeout(5000) });
+    if (response.ok) {
+      const payload: any = await response.json();
+      articles = Array.isArray(payload) ? payload : (payload?.data || payload?.articles || []);
     }
-    const payload: any = await response.json();
-    articles = Array.isArray(payload) ? payload : (payload?.data || payload?.articles || []);
   } catch (err) {
-    console.error('Gagal mengambil artikel dari Gents API:', err);
-    return res.status(502).json({
-      success: false,
-      message: 'Gagal mengambil artikel dari Gents API.',
-      data: []
-    });
+    console.warn('Gents API unreachable, falling back to local/Supabase DB:', err);
+  }
+
+  if (!Array.isArray(articles) || articles.length === 0) {
+    articles = await loadNewsAsync();
+    if (status) {
+      const targetStatus = String(status).toLowerCase();
+      articles = articles.filter(a => (a.status || 'publish').toLowerCase() === targetStatus);
+    }
+    if (category && String(category).toUpperCase() !== 'SEMUA') {
+      const targetCat = String(category).toUpperCase();
+      articles = articles.filter(a => (a.category || '').toUpperCase() === targetCat);
+    }
   }
 
   // Sahabat access filter: if requested by sahabat role or specified authorEmail
@@ -1508,7 +1512,7 @@ app.get('/api/auth/google/config', (req, res) => {
     clientId: GOOGLE_CLIENT_ID,
     domain: SITE_DOMAIN,
     redirectUris: [
-      'http://localhost:3060/api/auth/google',
+      'http://localhost:3000/api/auth/google',
       'http://localhost:3000/api/auth/callback/google',
       'https://www.goodnewsnusantara.my.id/api/auth/callback/google',
       'https://www.goodnewsnusantara.my.id/api/auth/google'
@@ -2910,7 +2914,7 @@ app.patch('/api/gentsight/admin/projects/:id/complete', (req, res) => {
 // Berbasis cache perangkat lokal (Cache-Control directives)
 // ============================================================
 const isProduction = process.env.NODE_ENV === 'production';
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3060;
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 // Dynamic XML Sitemap untuk Google Search Console (Gents, Gents Platform, Aplikasi Gents & Artikel)
 app.get('/sitemap.xml', async (req, res) => {
@@ -2989,6 +2993,8 @@ app.use('/api/', (req, res, next) => {
 });
 
 async function startServer() {
+  registerQrisRoutes(app);
+
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'public_html');
     const fallbackDistPath = path.resolve(__dirname, 'dist');
@@ -3051,11 +3057,6 @@ async function startServer() {
       });
     }
   } else {
-    registerQrisRoutes(app);
-    registerEconomyRoutes(app);
-    // Cek perpanjangan otomatis langganan setiap 1 jam
-    processMonthlyRenewals();
-    setInterval(processMonthlyRenewals, 60 * 60 * 1000);
     try {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
