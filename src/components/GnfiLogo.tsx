@@ -7,8 +7,12 @@ export function GnfiLogo({
   className?: string;
   isDarkMode?: boolean;
 }) {
-  const logoSrc = isDarkMode ? '/icon/logow.png' : '/icon/logoh.png';
-  const fallbackSrc = isDarkMode ? '/logow.png' : '/logoh.png';
+  const logoSrc = isDarkMode
+    ? '/NewLogoGNN/LogoH-removebg-preview.png'
+    : '/NewLogoGNN/Logow-removebg-preview.png';
+  const fallbackSrc = isDarkMode
+    ? '/NewLogoGNN/LogoH.jpg'
+    : '/NewLogoGNN/Logow.jpg';
 
   return (
     <img 

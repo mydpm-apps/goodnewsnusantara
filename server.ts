@@ -2,19 +2,16 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
-import dotenv from 'dotenv';
-import { GoogleGenAI, Type } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { registerQrisRoutes } from './server/qris/routes.js';
-
-dotenv.config();
+import { registerCommunityRoutes } from './server/community/routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Supabase Client Initialization
-const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || 'https://bqzcgwpyjanuvaqivpeo.supabase.co';
-const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_PJY02yK96tsrbpINNdAQoA_w_7CMN8Q';
+const supabaseUrl = 'https://bqzcgwpyjanuvaqivpeo.supabase.co';
+const supabaseAnonKey = 'sb_publishable_PJY02yK96tsrbpINNdAQoA_w_7CMN8Q';
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 console.log('Supabase Client initialized with URL:', supabaseUrl);
@@ -39,6 +36,9 @@ const BAD_USER_AGENTS = [
 ];
 
 app.use((req, res, next) => {
+  if (process.env.NODE_ENV !== 'production' || !req.path.startsWith('/api/')) {
+    return next();
+  }
   const ua = (req.headers['user-agent'] || '').toLowerCase();
   if (BAD_USER_AGENTS.some(bad => ua.includes(bad))) {
     return res.status(403).json({ error: 'Access forbidden: Suspicious User-Agent detected.' });
@@ -157,26 +157,6 @@ app.post('/api/upload', (req, res) => {
     return res.status(500).json({ success: false, message: 'Gagal menyimpan file media.' });
   }
 });
-
-// Initialize Gemini Client safely
-let ai: GoogleGenAI | null = null;
-const apiKey = process.env.GEMINI_API_KEY;
-
-if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
-  try {
-    ai = new GoogleGenAI({
-      apiKey: apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-    console.log('Gemini AI Client initialized successfully for Good News Nusantara.');
-  } catch (error) {
-    console.error('Failed to initialize Gemini Client:', error);
-  }
-}
 
 const DB_FILE = path.resolve(__dirname, 'gnn_news_db.json');
 const USERS_DB_FILE = path.resolve(__dirname, 'gnn_users_db.json');
@@ -742,7 +722,120 @@ function saveNews(articles: Article[]) {
   }
 }
 
+const LIVE_ARTICLES_API_URL = 'https://gents.my.id/api/articles.php';
+const LIVE_API_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+let liveArticlesCache: { data: Article[]; fetchedAt: number } | null = null;
+const LIVE_CACHE_TTL_MS = 3 * 60 * 1000;
+
+function mapLiveApiToArticle(row: any, idx = 0): Article {
+  const id = String(row.id || `gnn-${Date.now()}-${idx}`);
+  const rawImage = typeof row.image === 'string' ? row.image.trim() : '';
+  const image = rawImage.startsWith('http')
+    ? rawImage
+    : `https://gents.my.id/api/cover.php?id=${encodeURIComponent(id)}`;
+  const rawTags = Array.isArray(row.tags)
+    ? row.tags
+    : typeof row.tags === 'string' && row.tags.trim()
+    ? row.tags.split(',').map((t: string) => t.trim()).filter(Boolean)
+    : [];
+
+  return {
+    id,
+    category: String(row.category || 'NASIONAL').toUpperCase() as any,
+    subCategory: row.sub_category || row.subCategory || 'TERKINI',
+    title: row.title || '',
+    content: row.content || row.summary || '',
+    image,
+    caption: row.caption || '',
+    breaking: idx < 3,
+    featured: idx === 0,
+    popularRank: idx < 5 ? idx + 1 : undefined,
+    bullets: Array.isArray(row.bullets) ? row.bullets : [],
+    date: row.date || '',
+    timeAgo: row.time_ago || row.timeAgo || row.date || 'Terkini',
+    author: row.author || 'Redaksi GNN',
+    authorEmail: row.author_email || row.authorEmail || '',
+    editor: row.editor || 'Tim Redaksi GNN',
+    location: row.location || 'Indonesia',
+    keywords: rawTags,
+    imageCredit: row.image_credit || row.imageCredit || '',
+    likes: Number(row.likes || 0),
+    views: Number(row.views || 0),
+    comments: Array.isArray(row.comments) ? row.comments : [],
+    status: (row.status || 'publish') as any,
+    createdAt: row.created_at || row.createdAt,
+  };
+}
+
+async function fetchLiveArticlesFromApi(limit = 50): Promise<Article[]> {
+  if (liveArticlesCache && Date.now() - liveArticlesCache.fetchedAt < LIVE_CACHE_TTL_MS && liveArticlesCache.data.length > 0) {
+    return liveArticlesCache.data;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const response = await fetch(`${LIVE_ARTICLES_API_URL}?limit=${limit}`, {
+      headers: {
+        'User-Agent': LIVE_API_USER_AGENT,
+        'Accept': 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!response.ok) return [];
+    const payload = await response.json();
+    const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
+    if (rows.length === 0) return [];
+
+    const mapped = rows.map((row: any, idx: number) => mapLiveApiToArticle(row, idx));
+    liveArticlesCache = { data: mapped, fetchedAt: Date.now() };
+    return mapped;
+  } catch (e) {
+    console.warn('Live GNN API fetch failed, using fallback:', e);
+    return liveArticlesCache?.data || [];
+  }
+}
+
+async function fetchLiveArticleDetailFromApi(id: string): Promise<Article | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const response = await fetch(`${LIVE_ARTICLES_API_URL}?id=${encodeURIComponent(id)}`, {
+      headers: {
+        'User-Agent': LIVE_API_USER_AGENT,
+        'Accept': 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!response.ok) return null;
+    const payload = await response.json();
+    const row = Array.isArray(payload?.data) ? payload.data[0] : payload?.data || payload;
+    if (!row || !row.id) return null;
+    return mapLiveApiToArticle(row, 0);
+  } catch {
+    return null;
+  }
+}
+
 async function loadNewsAsync(): Promise<Article[]> {
+  const dummyIds = new Set(INITIAL_ARTICLES.map((a) => a.id));
+  const liveArticles = await fetchLiveArticlesFromApi(50);
+
+  if (liveArticles.length > 0) {
+    const localCustom = loadNews().filter((a) => !dummyIds.has(a.id));
+    const liveIds = new Set(liveArticles.map((a) => a.id));
+    const combined = [
+      ...liveArticles,
+      ...localCustom.filter((a) => !liveIds.has(a.id)),
+    ];
+    saveNews(combined);
+    return combined;
+  }
+
   try {
     const { data, error } = await supabase.from('articles').select('*').order('created_at', { ascending: false });
     if (!error && Array.isArray(data) && data.length > 0) {
@@ -1221,29 +1314,13 @@ app.get('/api/supabase/status', async (req, res) => {
 
 // 1. Get articles (supports ?status=publish|review|draft & ?authorEmail=...)
 app.get('/api/news', async (req, res) => {
-  const { status, authorEmail, role, category, page, limit } = req.query;
-  let articles: Article[] = [];
-
   try {
-    const params = new URLSearchParams();
-    if (status) params.set('status', String(status));
-    if (category) params.set('category', String(category));
-    if (page) params.set('page', String(page));
-    if (limit) params.set('limit', String(limit));
+    const { status, authorEmail, role, category, page, limit } = req.query;
+    let articles: Article[] = await Promise.race([
+      loadNewsAsync(),
+      new Promise<Article[]>((resolve) => setTimeout(() => resolve(loadNews()), 3500)),
+    ]);
 
-    const queryString = params.toString();
-    const gentsUrl = `https://gents.my.id/api/articles_all.php${queryString ? `?${queryString}` : ''}`;
-    const response = await fetch(gentsUrl, { signal: AbortSignal.timeout(5000) });
-    if (response.ok) {
-      const payload: any = await response.json();
-      articles = Array.isArray(payload) ? payload : (payload?.data || payload?.articles || []);
-    }
-  } catch (err) {
-    console.warn('Gents API unreachable, falling back to local/Supabase DB:', err);
-  }
-
-  if (!Array.isArray(articles) || articles.length === 0) {
-    articles = await loadNewsAsync();
     if (status) {
       const targetStatus = String(status).toLowerCase();
       articles = articles.filter(a => (a.status || 'publish').toLowerCase() === targetStatus);
@@ -1252,19 +1329,57 @@ app.get('/api/news', async (req, res) => {
       const targetCat = String(category).toUpperCase();
       articles = articles.filter(a => (a.category || '').toUpperCase() === targetCat);
     }
-  }
 
-  // Sahabat access filter: if requested by sahabat role or specified authorEmail
-  if (role === 'sahabat' && authorEmail) {
-    articles = articles.filter(a => a.authorEmail === authorEmail || a.author?.toLowerCase().includes((authorEmail as string).split('@')[0]));
-  }
+    // Sahabat access filter: if requested by sahabat role or specified authorEmail
+    if (role === 'sahabat' && authorEmail) {
+      articles = articles.filter(a => a.authorEmail === authorEmail || a.author?.toLowerCase().includes((authorEmail as string).split('@')[0]));
+    }
 
-  res.json({
-    success: true,
-    data: articles,
-    trendingTopics: TRENDING_TOPICS,
-    liveSchedule: LIVE_SCHEDULE
-  });
+    if (page || limit) {
+      const lim = Math.max(1, parseInt(String(limit || '20'), 10) || 20);
+      const pg = Math.max(1, parseInt(String(page || '1'), 10) || 1);
+      const offset = (pg - 1) * lim;
+      articles = articles.slice(offset, offset + lim);
+    }
+
+    return res.json({
+      success: true,
+      data: articles,
+      trendingTopics: TRENDING_TOPICS,
+      liveSchedule: LIVE_SCHEDULE
+    });
+  } catch (err) {
+    console.error('Error serving /api/news:', err);
+    return res.json({
+      success: true,
+      data: loadNews(),
+      trendingTopics: TRENDING_TOPICS,
+      liveSchedule: LIVE_SCHEDULE
+    });
+  }
+});
+
+// 1b. Get single article detail (full content + bullets)
+app.get('/api/news/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const liveDetail = await fetchLiveArticleDetailFromApi(id);
+    if (liveDetail) {
+      return res.json({ success: true, data: liveDetail });
+    }
+    const articles = await loadNewsAsync();
+    const found = articles.find((a) => a.id === id);
+    if (!found) {
+      return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
+    }
+    return res.json({ success: true, data: found });
+  } catch (err) {
+    const found = loadNews().find((a) => a.id === id);
+    if (!found) {
+      return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
+    }
+    return res.json({ success: true, data: found });
+  }
 });
 
 // 2. Create article with workflow status
@@ -1502,8 +1617,8 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // --- GOOGLE OAUTH CONFIGURATION & AUTHENTICATION ROUTES ---
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const GOOGLE_CLIENT_ID = '';
+const GOOGLE_CLIENT_SECRET = '';
 const SITE_DOMAIN = 'https://www.goodnewsnusantara.my.id';
 
 app.get('/api/auth/google/config', (req, res) => {
@@ -2431,7 +2546,7 @@ app.post('/api/news/:id/repost', async (req, res) => {
   res.json({ success: true, repostsCount: target.reposts.length, userReposted, feedId: target.id });
 });
 
-// 7. AI Generate Article (Gemini or simulated fallback)
+// 7. AI Generate Article (local template generator)
 app.post('/api/news/generate-ai', async (req, res) => {
   const { topic, category } = req.body;
   if (!topic) {
@@ -2439,113 +2554,38 @@ app.post('/api/news/generate-ai', async (req, res) => {
   }
 
   const selectedCategory = (category || 'NASIONAL').toUpperCase();
+  const simulatedTitle = `${topic.charAt(0).toUpperCase() + topic.slice(1)}: Gebrakan Baru yang Mengubah Peta Industri Nasional`;
+  const simulatedContent = `Langkah besar kembali diambil oleh para pemangku kepentingan menyusul dinamika pesat terkait ${topic}. Berdasarkan laporan investigasi mendalam, perkembangan ini menandai babak baru dalam transformasi sektor strategis tanah air.\n\nSejumlah pakar dan pengamat kebijakan publik menilai terobosan ini sebagai sinyal kuat bagi percepatan modernisasi nasional. "Kita tidak lagi sekadar menjadi pasar penonton, melainkan motor penggerak utama perubahan di kawasan regional," ujar salah seorang analis senior saat ditemui di Jakarta.\n\nPemerintah bersama pihak terkait kini tengah merampungkan peta jalan (roadmap) terintegrasi guna memastikan dampak positifnya dapat dirasakan langsung oleh masyarakat secara merata dan berkelanjutan.`;
 
-  if (!ai) {
-    // High-quality fallback simulation
-    const simulatedTitle = `${topic.charAt(0).toUpperCase() + topic.slice(1)}: Gebrakan Baru yang Mengubah Peta Industri Nasional`;
-    const simulatedContent = `Langkah besar kembali diambil oleh para pemangku kepentingan menyusul dinamika pesat terkait ${topic}. Berdasarkan laporan investigasi mendalam, perkembangan ini menandai babak baru dalam transformasi sektor strategis tanah air.\n\nSejumlah pakar dan pengamat kebijakan publik menilai terobosan ini sebagai sinyal kuat bagi percepatan modernisasi nasional. "Kita tidak lagi sekadar menjadi pasar penonton, melainkan motor penggerak utama perubahan di kawasan regional," ujar salah seorang analis senior saat ditemui di Jakarta.\n\nPemerintah bersama pihak terkait kini tengah merampungkan peta jalan (roadmap) terintegrasi guna memastikan dampak positifnya dapat dirasakan langsung oleh masyarakat secara merata dan berkelanjutan.`;
-    
-    const simulatedArticle: Article = {
-      id: 'gnn-' + Date.now(),
-      category: selectedCategory as any,
-      subCategory: 'FOKUS',
-      title: simulatedTitle,
-      content: simulatedContent,
-      image: 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1000&q=80',
-      caption: `Liputan khusus terkait dinamika ${topic}. (Good News Nusantara/File)`,
-      breaking: true,
-      featured: false,
-      bullets: [
-        `Gebrakan ${topic} picu pergeseran peta strategis nasional`,
-        'Pengamat nilai Indonesia kini siap jadi motor perubahan kawasan',
-        'Pemerintah siapkan roadmap terintegrasi multi-sektor',
-        'Simak analisis mendalam selengkapnya di Good News Nusantara'
-      ],
-      date: new Date().toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' }),
-      timeAgo: 'Baru saja',
-      author: 'Tim Redaksi Khusus',
-      editor: 'Editor Desk Khusus',
-      location: 'Jakarta, Good News Nusantara',
-      likes: 12,
-      views: 340,
-      comments: []
-    };
+  const simulatedArticle: Article = {
+    id: 'gnn-' + Date.now(),
+    category: selectedCategory as any,
+    subCategory: 'FOKUS',
+    title: simulatedTitle,
+    content: simulatedContent,
+    image: 'https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1000&q=80',
+    caption: `Liputan khusus terkait dinamika ${topic}. (Good News Nusantara/File)`,
+    breaking: true,
+    featured: false,
+    bullets: [
+      `Gebrakan ${topic} picu pergeseran peta strategis nasional`,
+      'Pengamat nilai Indonesia kini siap jadi motor perubahan kawasan',
+      'Pemerintah siapkan roadmap terintegrasi multi-sektor',
+      'Simak analisis mendalam selengkapnya di Good News Nusantara'
+    ],
+    date: new Date().toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' }),
+    timeAgo: 'Baru saja',
+    author: 'Tim Redaksi Khusus',
+    editor: 'Editor Desk Khusus',
+    location: 'Jakarta, Good News Nusantara',
+    likes: 12,
+    views: 340,
+    comments: []
+  };
 
-    await saveNewsItemAsync(simulatedArticle);
+  await saveNewsItemAsync(simulatedArticle);
 
-    return res.json({ success: true, data: simulatedArticle });
-  }
-
-  try {
-    const prompt = `Buatlah satu artikel berita mendalam dan tajam dengan gaya jurnalisme khas Good News Nusantara mengenai topik: "${topic}".
-Kategori: "${selectedCategory}".
-Syarat artikel:
-1. Judul tajam, faktual, profesional khas headline Good News Nusantara (8 - 14 kata).
-2. Isi berita minimal 3 paragraf. Gaya penulisan lugas, berimbang, menyertakan kutipan narasumber terpercaya atau pejabat berwenang, konteks latar belakang, serta implikasi ke depan.
-3. 4 butir poin ringkasan utama (maksimal 75 karakter per poin) untuk kebutuhan Instagram Story 9:16.
-4. Kata kunci pencarian gambar Unsplash berbahasa Inggris yang sangat relevan (misal: 'parliament-building', 'stock-market', 'football-stadium', 'digital-economy').
-
-Kembalikan respon dalam JSON valid:
-{
-  "title": "string",
-  "content": "string",
-  "bullets": ["string", "string", "string", "string"],
-  "imageKeyword": "string"
-}`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            content: { type: Type.STRING },
-            bullets: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            imageKeyword: { type: Type.STRING },
-          },
-          required: ['title', 'content', 'bullets', 'imageKeyword'],
-        },
-      },
-    });
-
-    const parsed = JSON.parse(response.text?.trim() || '{}');
-    const keyword = encodeURIComponent(parsed.imageKeyword || 'indonesia-news');
-    const imageUrl = `https://images.unsplash.com/featured/?${keyword}&auto=format&fit=crop&w=1200&q=80`;
-
-    const newArticle: Article = {
-      id: 'gnn-' + Date.now(),
-      category: selectedCategory as any,
-      subCategory: 'TERKINI',
-      title: parsed.title,
-      content: parsed.content,
-      image: imageUrl,
-      caption: `Dokumentasi terkait liputan ${parsed.title}. (Good News Nusantara)`,
-      breaking: false,
-      featured: false,
-      bullets: parsed.bullets,
-      date: new Date().toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short', year: 'numeric' }),
-      timeAgo: 'Baru saja',
-      author: 'Good News Nusantara Intelligence Desk',
-      editor: 'Redaktur Pelaksana',
-      location: 'Jakarta, Good News Nusantara',
-      likes: 0,
-      views: 1,
-      comments: []
-    };
-
-    await saveNewsItemAsync(newArticle);
-
-    res.json({ success: true, data: newArticle });
-  } catch (err: any) {
-    console.error('Gemini Generate Error:', err);
-    res.status(500).json({ success: false, message: 'Gagal membuat berita: ' + err.message });
-  }
+  return res.json({ success: true, data: simulatedArticle });
 });
 
 // =========================================================================
@@ -2914,7 +2954,15 @@ app.patch('/api/gentsight/admin/projects/:id/complete', (req, res) => {
 // Berbasis cache perangkat lokal (Cache-Control directives)
 // ============================================================
 const isProduction = process.env.NODE_ENV === 'production';
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+const portArgIdx = process.argv.indexOf('--port');
+const cliPort = portArgIdx !== -1 ? parseInt(process.argv[portArgIdx + 1], 10) : NaN;
+const envPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
+const nginxPort = process.env.NGINX_PORT ? parseInt(process.env.NGINX_PORT, 10) : 8080;
+const PORT = Number.isFinite(cliPort)
+  ? cliPort
+  : Number.isFinite(envPort) && envPort !== nginxPort
+  ? envPort
+  : Number(process.env.DEFAULT_APP_PORT || 3000);
 
 // Dynamic XML Sitemap untuk Google Search Console (Gents, Gents Platform, Aplikasi Gents & Artikel)
 app.get('/sitemap.xml', async (req, res) => {
@@ -2993,7 +3041,18 @@ app.use('/api/', (req, res, next) => {
 });
 
 async function startServer() {
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
+
   registerQrisRoutes(app);
+  registerCommunityRoutes(app, {
+    loadNewsAsync,
+    loadUsersAsync,
+    loadFeeds,
+  });
+
+  let viteServer: any = null;
 
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'public_html');
@@ -3057,21 +3116,63 @@ async function startServer() {
       });
     }
   } else {
-    try {
-      const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      app.use(vite.middlewares);
-    } catch (e) {
-      console.warn('Vite dev middleware skipped:', e);
-    }
+    app.get('/sw.js', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.sendFile(path.resolve(__dirname, 'public', 'sw.js'));
+    });
+
+    let viteMiddlewares: any = null;
+    const viteReadyPromise = (async () => {
+      try {
+        const { createServer: createViteServer } = await import('vite');
+        viteServer = await createViteServer({
+          server: { middlewareMode: true, hmr: false, ws: false },
+          appType: 'spa',
+        });
+        viteMiddlewares = viteServer.middlewares;
+      } catch (e) {
+        console.warn('Vite dev middleware skipped:', e);
+      }
+    })();
+
+    app.use(async (req, res, next) => {
+      try {
+        if (req.path.startsWith('/api/') || req.path === '/health') return next();
+        if (!viteMiddlewares) {
+          await viteReadyPromise;
+        }
+        if (viteMiddlewares) {
+          return viteMiddlewares(req, res, next);
+        }
+        return next();
+      } catch (err) {
+        return next(err);
+      }
+    });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Good News Nusantara Server listening on http://0.0.0.0:${PORT}`);
   });
+
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+  });
+
+  const shutdown = async () => {
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    if (viteServer && typeof viteServer.close === 'function') {
+      await viteServer.close().catch(() => {});
+    }
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer();

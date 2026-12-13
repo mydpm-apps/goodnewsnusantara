@@ -8,7 +8,7 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
 
@@ -101,11 +101,9 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       port: 3000,
       allowedHosts: true,
-      // HMR dinonaktifkan saat agen AI edit (mencegah kedip)
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {
-        ignored: ['**/gnn_*_db.json', '**/*.json', '**/*.zip', '**/dist/**'],
-      },
+      hmr: false,
+      ws: false,
+      watch: null,
     },
   };
 });

@@ -2,7 +2,5 @@
   "name": "Good News Nusantara",
   "description": "Good News Nusantara (GNN) adalah portal kabar baik, artikel inspiratif, dan inovasi lokal anak bangsa Indonesia.",
   "requestFramePermissions": [],
-  "capabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "capabilities": []
 }

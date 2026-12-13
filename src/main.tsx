@@ -14,11 +14,22 @@ initCache();
 createRoot(document.getElementById('root')!).render(<App />);
 
 // ============================================================
-// 3. Register Service Worker (Local Device Cache)
-//    Dijalankan SETELAH React mount agar tidak blokir rendering
+// 3. Register Service Worker (Hanya Production; di Dev mode bersihkan SW lama)
 // ============================================================
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
+    if (import.meta.env.DEV) {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+      if ('caches' in window) {
+        caches.keys()
+          .then((keys) => Promise.all(keys.filter((k) => k.startsWith('gnn-')).map((k) => caches.delete(k))))
+          .catch(() => {});
+      }
+      return;
+    }
+
     navigator.serviceWorker
       .register('/sw.js', { scope: '/' })
       .then((registration) => {

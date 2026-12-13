@@ -15,23 +15,17 @@ interface BriConfig {
 }
 
 function getConfig(): BriConfig {
-  const modeEnv = (process.env.BRI_QRIS_MODE || 'mock').toLowerCase();
-  const mode: BriMode =
-    modeEnv === 'production' ? 'production' : modeEnv === 'sandbox' ? 'sandbox' : 'mock';
+  const mode: BriMode = 'mock';
 
   return {
     mode,
-    baseUrl:
-      process.env.BRI_BASE_URL ||
-      (mode === 'production'
-        ? 'https://partner.api.bri.co.id'
-        : 'https://sandbox.partner.api.bri.co.id'),
-    clientId: process.env.BRI_CLIENT_ID || '',
-    clientSecret: process.env.BRI_CLIENT_SECRET || '',
-    partnerId: process.env.BRI_PARTNER_ID || process.env.BRI_CLIENT_ID || '',
-    channelId: process.env.BRI_CHANNEL_ID || '95221',
-    merchantId: process.env.BRI_MERCHANT_ID || '00007100010926',
-    terminalId: process.env.BRI_TERMINAL_ID || '213141251124',
+    baseUrl: 'https://sandbox.partner.api.bri.co.id',
+    clientId: '',
+    clientSecret: '',
+    partnerId: '',
+    channelId: '95221',
+    merchantId: '00007100010926',
+    terminalId: '213141251124',
   };
 }
 

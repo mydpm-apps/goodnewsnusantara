@@ -5,7 +5,7 @@
 // untuk API data, Network-First untuk navigasi HTML
 // ============================================================
 
-const CACHE_VERSION = 'gnn-v2.4';
+const CACHE_VERSION = 'gnn-v2.5';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const API_CACHE    = `${CACHE_VERSION}-api`;
 const IMAGE_CACHE  = `${CACHE_VERSION}-images`;
@@ -19,11 +19,18 @@ const TTL = {
   static: 7  * 24 * 60 * 60 * 1000, // Aset statis: 7 hari
 };
 
-// Aset yang di-pre-cache saat install
+// Aset statis aman untuk di-precache (jangan precache '/' agar warmup/error HTML tidak pernah tersimpan)
 const PRECACHE_ASSETS = [
-  '/',
   '/favicon.png',
 ];
+
+function isWarmupOrDevHtml(text) {
+  return (
+    text.includes('warmup_start_time') ||
+    text.includes('__aistudio_warmup_failed') ||
+    text.includes('/@vite/client')
+  );
+}
 
 // ============================================================
 // INSTALL - Pre-cache aset penting
@@ -43,7 +50,7 @@ self.addEventListener('install', (event) => {
 });
 
 // ============================================================
-// ACTIVATE - Bersihkan cache versi lama
+// ACTIVATE - Bersihkan cache versi lama (termasuk gnn-v2.4)
 // ============================================================
 self.addEventListener('activate', (event) => {
   const VALID = [STATIC_CACHE, API_CACHE, IMAGE_CACHE, FONT_CACHE];
@@ -66,10 +73,22 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Abaikan non-GET, extension, dan websocket
+  // Abaikan non-GET, extension, websocket, dan endpoint internal dev/platform
   if (request.method !== 'GET') return;
   if (url.protocol === 'chrome-extension:') return;
   if (url.protocol === 'ws:' || url.protocol === 'wss:') return;
+  if (
+    url.pathname === '/sw.js' ||
+    url.pathname === '/health' ||
+    url.pathname === '/warmup.html' ||
+    url.pathname.startsWith('/_aistudio-') ||
+    url.pathname.startsWith('/__aistudio_') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
+    return;
+  }
 
   // ---- FONT: Cache-First 30 hari ----
   if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
@@ -79,7 +98,6 @@ self.addEventListener('fetch', (event) => {
 
   // ---- API GNN: Stale-While-Revalidate ----
   if (url.pathname.startsWith('/api/')) {
-    // Jangan cache endpoint mutasi
     const SKIP = ['/like','/comment','/generate','/login','/register',
                   '/save','/delete','/update','/upload','/gentsight/join'];
     if (SKIP.some((s) => url.pathname.includes(s))) return;
@@ -97,26 +115,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // ---- ASET STATIS (JS/CSS/fonts): Cache-First 7 hari ----
+  // ---- ASET STATIS PRODUCTION BER-HASH (/assets/*): Cache-First 7 hari ----
   if (
-    /\.(js|css|woff2?|ttf|eot)(\?.*)?$/i.test(url.pathname) ||
-    request.destination === 'script' ||
-    request.destination === 'style'
+    url.pathname.startsWith('/assets/') &&
+    /\.(js|css|woff2?|ttf|eot)(\?.*)?$/i.test(url.pathname)
   ) {
     event.respondWith(cacheFirst(request, STATIC_CACHE, TTL.static));
     return;
   }
 
-  // ---- NAVIGASI HTML: Stale-While-Revalidate (0ms instan dari cache lokal) ----
+  // ---- NAVIGASI HTML: Network-First (hindari cache halaman warmup/error) ----
   if (request.mode === 'navigate') {
-    event.respondWith(staleWhileRevalidate(request, STATIC_CACHE, 30 * 1000));
+    event.respondWith(networkFirstWithFallback(request));
     return;
   }
 });
 
 // ============================================================
 // STRATEGY: Cache-First
-// Ambil dari cache perangkat dulu (super cepat), jika expired/absen -> network
 // ============================================================
 async function cacheFirst(request, cacheName, ttl) {
   const cache  = await caches.open(cacheName);
@@ -124,8 +140,8 @@ async function cacheFirst(request, cacheName, ttl) {
 
   if (cached) {
     const ts = cached.headers.get('sw-cached-at');
-    if (ts && (Date.now() - parseInt(ts)) < ttl) {
-      return cached; // HIT — langsung dari perangkat lokal
+    if (ts && (Date.now() - parseInt(ts, 10)) < ttl) {
+      return cached;
     }
   }
 
@@ -136,14 +152,13 @@ async function cacheFirst(request, cacheName, ttl) {
     }
     return network;
   } catch {
-    if (cached) return cached; // Offline fallback ke cache lama
+    if (cached) return cached;
     return new Response('', { status: 503 });
   }
 }
 
 // ============================================================
 // STRATEGY: Stale-While-Revalidate
-// Balas LANGSUNG dari cache (instant), update di background
 // ============================================================
 async function staleWhileRevalidate(request, cacheName, ttl) {
   const cache  = await caches.open(cacheName);
@@ -157,27 +172,32 @@ async function staleWhileRevalidate(request, cacheName, ttl) {
 
   if (cached) {
     const ts      = cached.headers.get('sw-cached-at');
-    const expired = ts && (Date.now() - parseInt(ts)) > ttl;
-    if (expired) refresh(); // Update background, kembalikan cache dulu
+    const expired = !ts || (Date.now() - parseInt(ts, 10)) > ttl;
+    if (expired) refresh();
     return cached;
   }
 
-  // Belum ada cache — tunggu network
-  return refresh() || new Response('{}', {
+  return (await refresh()) || new Response('{}', {
     status: 503,
     headers: { 'Content-Type': 'application/json' },
   });
 }
 
 // ============================================================
-// STRATEGY: Network-First + SPA fallback offline
+// STRATEGY: Network-First + SPA fallback offline (tanpa cache warmup)
 // ============================================================
 async function networkFirstWithFallback(request) {
   try {
     const r = await fetch(request);
     if (r.ok) {
-      const cache = await caches.open(STATIC_CACHE);
-      await cache.put(request, r.clone());
+      const contentType = r.headers.get('content-type') || '';
+      if (contentType.includes('text/html')) {
+        const html = await r.clone().text();
+        if (!isWarmupOrDevHtml(html) && html.includes('id="root"')) {
+          const cache = await caches.open(STATIC_CACHE);
+          await cache.put(request, stampResponse(r.clone()));
+        }
+      }
     }
     return r;
   } catch {

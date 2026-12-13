@@ -40,7 +40,8 @@ import {
   Facebook,
   Sparkles,
   Repeat2,
-  MessageCircle
+  MessageCircle,
+  BadgeCheck
 } from 'lucide-react';
 import { GnfiLogo } from './components/GnfiLogo';
 import type { StaticPageType } from './components/StaticPages';
@@ -630,10 +631,11 @@ export default function App() {
     setLoading(true);
     try {
       const GENTS_API = '/api/news';
+      const LIVE_CACHE_KEY = '/api/news:live';
       if (forceRefresh) {
-        await invalidateCache([GENTS_API]);
+        await invalidateCache([GENTS_API, LIVE_CACHE_KEY]);
       }
-      const data = await fetchWithCache<any>(GENTS_API, CACHE_TTL.articles);
+      const data = await fetchWithCache<any>(GENTS_API, CACHE_TTL.articles, LIVE_CACHE_KEY);
       const rawList = Array.isArray(data)
         ? data
         : Array.isArray(data?.data)
@@ -821,6 +823,18 @@ export default function App() {
     const slug = slugify(art.title);
     window.location.hash = `#/${username}/${slug}`;
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (!art.content || art.content.length < 350 || art.content.trim().endsWith('...')) {
+      fetch(`/api/news/${encodeURIComponent(art.id)}`)
+        .then((r) => r.json())
+        .then((res) => {
+          if (res?.success && res?.data?.content) {
+            setDetailArticle((prev) => (prev && prev.id === art.id ? { ...prev, ...res.data } : prev));
+            setArticles((prev) => prev.map((a) => (a.id === art.id ? { ...a, ...res.data } : a)));
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   // Navigate to author profile with /#/profil/:username format
@@ -1093,6 +1107,21 @@ export default function App() {
   const sideArticles = articles.filter(a => a.id !== featuredArticle?.id).slice(0, 4);
   const popularArticles = [...articles].sort((a, b) => (b.views || 0) - (a.views || 0)).slice(0, 5);
   const breakingArticles = articles.filter(a => a.breaking);
+
+  const topTerbaruArticles = articles.slice(0, 4);
+  const topTrendingArticles = (() => {
+    const picked = popularArticles.filter(a => !topTerbaruArticles.some(t => t.id === a.id));
+    const fill = articles.filter(a => !topTerbaruArticles.some(t => t.id === a.id) && !picked.some(p => p.id === a.id));
+    return [...picked, ...fill].slice(0, 3);
+  })();
+  const topUsedIds = new Set([...topTerbaruArticles, ...topTrendingArticles].map(a => a.id));
+  const topCenterPool = articles.filter(a => !topUsedIds.has(a.id));
+  const topCenterLead = topCenterPool[0] || featuredArticle;
+  const topCenterSubs = (
+    topCenterPool.length > 1
+      ? topCenterPool.slice(1, 3)
+      : articles.filter(a => a.id !== topCenterLead?.id).slice(0, 2)
+  );
 
   const CATEGORIES = [
     'SEMUA',
@@ -1586,8 +1615,8 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right: Inline Search Input, Dark Mode Toggle, Tulis Button & Mobile Toggle */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {/* Right: Inline Search Input, Dark Mode Toggle & Mobile Toggle */}
+          <div className="ml-auto flex items-center justify-end gap-2 sm:gap-3 shrink-0 -mr-1 sm:-mr-2 lg:-mr-3">
             {/* Inline Header Search Box (Desktop & Tablet) */}
             <div className="relative hidden sm:flex items-center min-w-[170px] max-w-[220px] lg:max-w-[250px] w-full">
               <input
@@ -1627,22 +1656,6 @@ export default function App() {
               ) : (
                 <Moon className="w-5 h-5 stroke-[2.2]" />
               )}
-            </button>
-
-            {/* Tulis Button (Single Action Button) */}
-            <button
-              onClick={() => {
-                if (studioUser) {
-                  setActiveTab('cms');
-                } else {
-                  setActiveTab('loginStudio');
-                }
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="bg-[#CC0000] hover:bg-red-700 text-white rounded-lg px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-bold transition-colors cursor-pointer shadow-xs flex items-center gap-1.5"
-              title="Tulis Berita Baru / Masuk Studio"
-            >
-              <span>Tulis</span>
             </button>
 
             {/* Mobile Hamburger Toggle */}
@@ -1859,6 +1872,123 @@ export default function App() {
         {!loading && activeTab === 'home' && (
           <div className="space-y-10">
 
+            {/* TOP 3-COLUMN EDITORIAL SPOTLIGHT (TERBARU | UTAMA | TRENDING) */}
+            {selectedCategory === 'SEMUA' && !searchQuery && articles.length > 0 && (
+              <section className="border-b border-zinc-200 dark:border-zinc-800 pb-8">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+
+                  {/* Left Column (3 cols): Terbaru */}
+                  <div className="lg:col-span-3 order-2 lg:order-1">
+                    <h2 className="text-xl font-black tracking-tight text-zinc-900 dark:text-zinc-100 mb-4">
+                      Terbaru
+                    </h2>
+                    <div className="relative pl-4 border-l border-zinc-200 dark:border-zinc-800 space-y-5">
+                      {topTerbaruArticles.map((art, idx) => (
+                        <article
+                          key={art.id}
+                          onClick={() => openDetail(art)}
+                          className="relative cursor-pointer group"
+                        >
+                          <span className="absolute -left-[21px] top-1 w-2.5 h-2.5 rounded-full border-2 border-[#CC0000] bg-white dark:bg-zinc-950" />
+                          {idx === 0 && (
+                            <div className="mt-2 mb-2.5 aspect-video w-full rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800">
+                              <img
+                                src={art.image}
+                                alt={art.title}
+                                style={{ objectPosition: art.coverPosition || '50% 50%' }}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            </div>
+                          )}
+                          <h3 className="mt-1 text-sm sm:text-[15px] font-bold leading-snug text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 transition-colors line-clamp-3">
+                            {art.title}
+                          </h3>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Center Column (6 cols): Lead Story + 2 Sub-Feature Cards */}
+                  <div className="lg:col-span-6 order-1 lg:order-2">
+                    {topCenterLead && (
+                      <div
+                        onClick={() => openDetail(topCenterLead)}
+                        className="cursor-pointer group relative aspect-[16/10] sm:aspect-[16/11] w-full overflow-hidden rounded-xl bg-zinc-900 shadow-sm border border-zinc-200 dark:border-zinc-800"
+                      >
+                        <img
+                          src={topCenterLead.image}
+                          alt={topCenterLead.title}
+                          style={{ objectPosition: topCenterLead.coverPosition || '50% 50%' }}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-out"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/45 to-transparent flex flex-col justify-end p-5 sm:p-6">
+                          <h2 className="text-xl sm:text-2xl md:text-[28px] font-extrabold text-white group-hover:text-orange-300 transition-colors leading-tight drop-shadow-md">
+                            {topCenterLead.title}
+                          </h2>
+                        </div>
+                      </div>
+                    )}
+
+                    {topCenterSubs.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
+                        {topCenterSubs.map((subArt) => (
+                          <article
+                            key={subArt.id}
+                            onClick={() => openDetail(subArt)}
+                            className="cursor-pointer group"
+                          >
+                            <div className="aspect-[16/10] w-full rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 mb-2.5">
+                              <img
+                                src={subArt.image}
+                                alt={subArt.title}
+                                style={{ objectPosition: subArt.coverPosition || '50% 50%' }}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            </div>
+                            <h3 className="mt-1 text-sm font-bold leading-snug text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 transition-colors line-clamp-3">
+                              {subArt.title}
+                            </h3>
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right Column (3 cols): Trending */}
+                  <div className="lg:col-span-3 order-3">
+                    <h2 className="text-xl font-black tracking-tight text-zinc-900 dark:text-zinc-100 mb-4">
+                      Trending
+                    </h2>
+                    <div className="relative pl-4 border-l border-zinc-200 dark:border-zinc-800 space-y-5">
+                      {topTrendingArticles.map((art, idx) => (
+                        <article
+                          key={art.id}
+                          onClick={() => openDetail(art)}
+                          className="relative cursor-pointer group"
+                        >
+                          <span className="absolute -left-[21px] top-1 w-2.5 h-2.5 rounded-full border-2 border-[#CC0000] bg-white dark:bg-zinc-950" />
+                          {idx === 0 && (
+                            <div className="mt-2 mb-2.5 aspect-video w-full rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800">
+                              <img
+                                src={art.image}
+                                alt={art.title}
+                                style={{ objectPosition: art.coverPosition || '50% 50%' }}
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                            </div>
+                          )}
+                          <h3 className="mt-1 text-sm sm:text-[15px] font-bold leading-snug text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 transition-colors line-clamp-3">
+                            {art.title}
+                          </h3>
+                        </article>
+                      ))}
+                    </div>
+                  </div>
+
+                </div>
+              </section>
+            )}
+
             {/* A. SIGNATURE HERO GRID (CNN INDONESIA HEADLINE UTAMA) */}
             {selectedCategory === 'SEMUA' && !searchQuery && featuredArticle && (
               <section className="border-b border-zinc-200 dark:border-zinc-800 pb-8">
@@ -1961,84 +2091,6 @@ export default function App() {
                     ))}
                   </div>
 
-                </div>
-              </section>
-            )}
-
-            {/* ============================================================== */}
-            {/* SPACE KHUSUS: GNN TV (NORMAL & SEARCH VIDEO RESULTS) */}
-            {/* ============================================================== */}
-            {((selectedCategory === 'SEMUA' && !searchQuery && videos.length > 0) || (searchQuery.trim() !== '' && filteredVideos.length > 0)) && (
-              <section className="border-b border-zinc-200 dark:border-zinc-800 pb-10">
-                {/* Header Section */}
-                <div className="flex items-center justify-between pb-2 mb-6 border-b border-zinc-100 dark:border-zinc-800/60">
-                  <div>
-                    <h2 className="text-lg sm:text-xl font-black uppercase tracking-tight text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                      <Tv className="w-5 h-5 text-[#CC0000]" />
-                      <span>{searchQuery ? `GNN TV - HASIL PENCARIAN VIDEO (${filteredVideos.length})` : 'GNN TV'}</span>
-                    </h2>
-                    <div className="w-12 h-1 bg-[#CC0000] mt-1.5 rounded-full" />
-                  </div>
-
-                  <button
-                    onClick={() => {
-                      setActiveTab('tv');
-                      window.location.hash = '#tv';
-                    }}
-                    className="text-xs font-extrabold text-zinc-800 dark:text-zinc-200 hover:text-[#CC0000] dark:hover:text-red-400 uppercase tracking-wider flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <span>LIHAT SEMUA VIDEO</span>
-                    <ChevronRight className="w-3.5 h-3.5 text-[#CC0000]" />
-                  </button>
-                </div>
-
-                {/* Video Cards Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6 sm:gap-8">
-                  {(searchQuery ? filteredVideos : videos.slice(0, 4)).map((vid) => (
-                    <article
-                      key={vid.id}
-                      onClick={() => {
-                        setActiveVideo(vid);
-                        setActiveTab('tv');
-                        window.location.hash = `#tv?v=${vid.id}`;
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                      }}
-                      className="group cursor-pointer flex flex-col items-start"
-                    >
-                      {/* Video Thumbnail with Play Button Overlay */}
-                      <div className="aspect-video w-full rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 relative shadow-xs">
-                        <img
-                          src={`https://img.youtube.com/vi/${vid.youtubeId}/hqdefault.jpg`}
-                          alt={vid.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                          onError={(e) => {
-                            (e.target as HTMLImageElement).src =
-                              `https://img.youtube.com/vi/${vid.youtubeId}/mqdefault.jpg`;
-                          }}
-                        />
-                        <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 flex items-center justify-center transition-colors">
-                          <div className="w-11 h-11 rounded-full bg-[#CC0000] text-white flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
-                            <Play className="w-4 h-4 fill-current ml-0.5" />
-                          </div>
-                        </div>
-                        {vid.duration && (
-                          <span className="absolute bottom-2 right-2 bg-black/80 text-white text-[10px] font-mono px-1.5 py-0.5 rounded font-bold">
-                            {vid.duration}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Video Title */}
-                      <h3 className="font-bold text-base sm:text-[17px] text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 leading-snug line-clamp-2 mt-3.5 mb-1.5 transition-colors">
-                        {vid.title}
-                      </h3>
-
-                      {/* Video Category in Red */}
-                      <span className="text-xs sm:text-sm font-bold text-[#CC0000] dark:text-red-400 capitalize">
-                        {vid.category}
-                      </span>
-                    </article>
-                  ))}
                 </div>
               </section>
             )}
@@ -2884,7 +2936,7 @@ export default function App() {
                   {/* 4 ELEMEN PATEN DI 4 SUDUT FRAME */}
                   {/* 1. Kiri Atas: Logo Good News Nusantara */}
                   <div className="absolute top-0 left-4 z-30 flex items-start select-none">
-                    <img src="/icon/logow.png" alt="Good News Nusantara" className="h-10 sm:h-12 w-auto object-contain drop-shadow-lg" />
+                    <img src="/NewLogoGNN/LogoH-removebg-preview.png" alt="Good News Nusantara" className="h-10 sm:h-12 w-auto object-contain drop-shadow-lg" />
                   </div>
 
                   {/* 2. Kanan Atas: Kategori */}
