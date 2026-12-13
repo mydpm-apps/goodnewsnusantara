@@ -991,58 +991,54 @@ export default function App() {
   // Navigation categories with subcategories dropdown configuration
   const CATEGORY_NAV_ITEMS: { name: string; subcategories?: string[] }[] = [
     {
-      name: 'Ekonomi',
-      subcategories: ['Ekonomi', 'Bisnis', 'Investasi', 'Ketenagakerjaan'],
-    },
-    {
-      name: 'Saintek',
-      subcategories: ['Pendidikan', 'Teknologi', 'Sains', 'Antariksa', 'Lingkungan'],
-    },
-    {
-      name: 'Politik',
-      subcategories: ['Kebijakan', 'Nasional', 'Asean', 'Internasional'],
+      name: 'Berita',
+      subcategories: ['Internasional', 'Nasional', 'Daerah', 'Politik'],
     },
     {
       name: 'Hukum',
-      subcategories: ['Hukum', 'Kriminal', 'Investigasi'],
+      subcategories: ['Peradilan', 'Kebijakan', 'Aktivis', 'Kriminal', 'Investigasi'],
+    },
+    {
+      name: 'Ekobis',
+      subcategories: ['Industri', 'Bisnis & UMKM', 'Keuangan', 'Perekonomian', 'Investasi', 'Ketenagakerjaan'],
+    },
+    {
+      name: 'Saintek',
+      subcategories: ['Pendidikan', 'Teknologi', 'Riset & Sains', 'Inovasi', 'Antariksa'],
+    },
+    {
+      name: 'Lingkungan',
+      subcategories: ['Konservasi', 'Iklim', 'Energi & EBT', 'Maritim', 'Kehutanan', 'Satwa & Biodiversitas', 'Bencana'],
     },
     {
       name: 'Sosial',
-      subcategories: ['Sosial', 'Sejarah', 'Budaya', 'Gastronomi', 'Seni & Sastra'],
+      subcategories: ['Inspirasi', 'Kemanusiaan', 'Budaya & Tradisi', 'Sejarah', 'Seni & Sastra'],
     },
     {
       name: 'Lifestyle',
-      subcategories: ['Religi', 'Olahraga', 'Hiburan', 'Kesehatan', 'Media Kreatif', 'Film & Series', 'Pariwisata'],
+      subcategories: ['Religi', 'Pariwisata', 'Olahraga', 'Kuliner', 'Film', 'Musik', 'Fiksi', 'Kesehatan', 'Entertainment', 'Game'],
+    },
+    {
+      name: 'Her',
+      subcategories: ['Kecantikan', 'Fashion', 'Karier Wanita', 'Kesehatan Wanita', 'Inspirasi Perempuan'],
+    },
+    {
+      name: 'Mom & Baby',
+      subcategories: ['Kehamilan', 'Parenting', 'Tumbuh Kembang', 'Gizi Anak', 'Kesehatan Ibu & Anak'],
     },
   ];
 
   const SUB_CATEGORIES = [
     'SEMUA',
-    'Ekonomi',
-    'Bisnis',
-    'Investasi',
-    'Ketenagakerjaan',
-    'Pendidikan',
-    'Teknologi',
-    'Lingkungan',
-    'Kebijakan',
-    'Nasional',
-    'Asean',
-    'Internasional',
-    'Hukum',
-    'Kriminal',
-    'Investigasi',
-    'Sosial',
-    'Budaya',
-    'Gastronomi',
-    'Seni & Sastra',
-    'Religi',
-    'Olahraga',
-    'Hiburan',
-    'Kesehatan',
-    'Media Kreatif',
-    'Film & Series',
-    'Pariwisata',
+    'Internasional', 'Nasional', 'Daerah', 'Politik',
+    'Peradilan', 'Kebijakan', 'Aktivis', 'Kriminal', 'Investigasi',
+    'Industri', 'Bisnis & UMKM', 'Keuangan', 'Perekonomian', 'Investasi', 'Ketenagakerjaan',
+    'Pendidikan', 'Teknologi', 'Riset & Sains', 'Inovasi', 'Antariksa',
+    'Konservasi', 'Iklim', 'Energi & EBT', 'Maritim', 'Kehutanan', 'Satwa & Biodiversitas', 'Bencana',
+    'Inspirasi', 'Kemanusiaan', 'Budaya & Tradisi', 'Sejarah', 'Seni & Sastra',
+    'Religi', 'Pariwisata', 'Olahraga', 'Kuliner', 'Film', 'Musik', 'Fiksi', 'Kesehatan', 'Entertainment', 'Game',
+    'Kecantikan', 'Fashion', 'Karier Wanita', 'Kesehatan Wanita', 'Inspirasi Perempuan',
+    'Kehamilan', 'Parenting', 'Tumbuh Kembang', 'Gizi Anak', 'Kesehatan Ibu & Anak'
   ];
 
   // Filtered articles (Comprehensive search)
@@ -1070,12 +1066,15 @@ export default function App() {
 
     // Map parent categories to their relevant keywords/subcategories
     const categoryMap: Record<string, string[]> = {
-      'ekonomi': ['ekonomi', 'bisnis', 'investasi', 'ketenagakerjaan'],
-      'saintek': ['saintek', 'pendidikan', 'teknologi', 'iptek', 'sains', 'antariksa', 'lingkungan'],
-      'politik': ['politik', 'kebijakan', 'nasional', 'asean', 'internasional', 'pemerintah', 'dpr'],
-      'hukum': ['hukum', 'kriminal', 'investigasi', 'sidang', 'kejaksaan', 'polisi'],
-      'sosial': ['sosial', 'sejarah', 'budaya', 'gastronomi', 'seni & sastra', 'seni', 'sastra', 'kuliner', 'tradisi', 'nusantara'],
-      'lifestyle': ['lifestyle', 'gaya hidup', 'religi', 'olahraga', 'hiburan', 'kesehatan', 'media kreatif', 'film & series', 'pariwisata', 'musik', 'film', 'wisata']
+      'berita': ['berita', 'internasional', 'nasional', 'daerah', 'politik'],
+      'hukum': ['hukum', 'peradilan', 'kebijakan', 'aktivis', 'kriminal', 'investigasi'],
+      'ekobis': ['ekobis', 'ekonomi', 'industri', 'bisnis & umkm', 'keuangan', 'perekonomian', 'investasi', 'ketenagakerjaan'],
+      'saintek': ['saintek', 'pendidikan', 'teknologi', 'riset & sains', 'inovasi', 'antariksa'],
+      'lingkungan': ['lingkungan', 'konservasi', 'iklim', 'energi & ebt', 'maritim', 'kehutanan', 'satwa & biodiversitas', 'bencana'],
+      'sosial': ['sosial', 'inspirasi', 'kemanusiaan', 'budaya & tradisi', 'sejarah', 'seni & sastra'],
+      'lifestyle': ['lifestyle', 'religi', 'pariwisata', 'olahraga', 'kuliner', 'film', 'musik', 'fiksi', 'kesehatan', 'entertainment', 'game'],
+      'her': ['her', 'kecantikan', 'fashion', 'karier wanita', 'kesehatan wanita', 'inspirasi perempuan'],
+      'mom & baby': ['mom & baby', 'kehamilan', 'parenting', 'tumbuh kembang', 'gizi anak', 'kesehatan ibu & anak']
     };
 
     const searchTerms = categoryMap[sel] || [sel];
@@ -1531,29 +1530,6 @@ export default function App() {
 
           {/* Center: Top Navigation Links with Subcategory Dropdowns (Desktop) */}
           <nav className="hidden lg:flex items-center gap-5 xl:gap-7 flex-1 pl-2 xl:pl-4">
-            {/* Nav Feeds (Posisinya di paling awal) */}
-            <div className="relative py-2">
-              <button
-                onClick={() => {
-                  setActiveTab('feeds');
-                  window.location.hash = '#/feeds';
-                  setSearchQuery('');
-                }}
-                className={`text-[15px] font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                  activeTab === 'feeds'
-                    ? 'text-[#E64A19]'
-                    : isDarkMode
-                    ? 'text-zinc-200 hover:text-[#E64A19]'
-                    : 'text-zinc-900 hover:text-[#E64A19]'
-                }`}
-              >
-                <span>Feeds</span>
-                {activeTab === 'feeds' && (
-                  <span className="absolute -bottom-0.5 left-0 right-0 h-[3px] bg-[#E64A19] rounded-full" />
-                )}
-              </button>
-            </div>
-
             {CATEGORY_NAV_ITEMS.map((item) => {
               const isActive = selectedCategory === item.name || (item.subcategories && item.subcategories.includes(selectedCategory));
               return (
@@ -1617,31 +1593,45 @@ export default function App() {
 
           {/* Right: Inline Search Input, Dark Mode Toggle & Mobile Toggle */}
           <div className="ml-auto flex items-center justify-end gap-2 sm:gap-3 shrink-0 -mr-1 sm:-mr-2 lg:-mr-3">
-            {/* Inline Header Search Box (Desktop & Tablet) */}
-            <div className="relative hidden sm:flex items-center min-w-[170px] max-w-[220px] lg:max-w-[250px] w-full">
-              <input
-                type="text"
-                placeholder="Cari berita..."
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  if (activeTab === 'detail') setActiveTab('home');
-                }}
-                className={`w-full border rounded-full py-1.5 pl-3.5 pr-8 text-xs font-medium focus:outline-none focus:border-[#CC0000] transition-all ${
-                  isDarkMode
-                    ? 'bg-zinc-800/90 border-zinc-700 text-white placeholder-zinc-400 focus:bg-zinc-900'
-                    : 'bg-zinc-100 border-zinc-200 text-zinc-900 placeholder-zinc-500 focus:bg-white'
-                }`}
-              />
-              <Search className="w-3.5 h-3.5 text-zinc-400 absolute right-3 pointer-events-none" />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-7 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 cursor-pointer"
-                  title="Hapus Pencarian"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            {/* Search Icon & Toggle Popup (Desktop) */}
+            <div className="relative">
+              <button
+                onClick={() => setSearchOpen(!searchOpen)}
+                className={`p-1.5 transition-colors cursor-pointer rounded-full ${isDarkMode ? 'text-zinc-200 hover:text-white hover:bg-zinc-800' : 'text-zinc-700 hover:text-zinc-950 hover:bg-zinc-100'}`}
+                title="Cari Berita"
+              >
+                <Search className="w-5 h-5 stroke-[2.2]" />
+              </button>
+
+              {searchOpen && (
+                <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-xl p-3 z-50 animate-in fade-in">
+                  <div className="relative flex items-center">
+                    <input
+                      type="text"
+                      placeholder="Cari berita..."
+                      autoFocus
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        if (activeTab === 'detail') setActiveTab('home');
+                      }}
+                      className={`w-full border rounded-full py-2 pl-3.5 pr-9 text-xs font-medium focus:outline-none focus:border-[#CC0000] ${
+                        isDarkMode
+                          ? 'bg-zinc-800 border-zinc-700 text-white placeholder-zinc-400'
+                          : 'bg-zinc-100 border-zinc-200 text-zinc-900 placeholder-zinc-500'
+                      }`}
+                    />
+                    <Search className="w-4 h-4 text-zinc-400 absolute right-3 pointer-events-none" />
+                    {searchQuery && (
+                      <button
+                        onClick={() => setSearchQuery('')}
+                        className="absolute right-8 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -1913,7 +1903,7 @@ export default function App() {
                     {topCenterLead && (
                       <div
                         onClick={() => openDetail(topCenterLead)}
-                        className="cursor-pointer group relative aspect-[16/10] sm:aspect-[16/11] w-full overflow-hidden rounded-xl bg-zinc-900 shadow-sm border border-zinc-200 dark:border-zinc-800"
+                        className="cursor-pointer group relative aspect-[16/10] sm:aspect-[16/9] w-full overflow-hidden rounded-xl bg-zinc-900 shadow-sm border border-zinc-200 dark:border-zinc-800"
                       >
                         <img
                           src={topCenterLead.image}
@@ -1921,7 +1911,7 @@ export default function App() {
                           style={{ objectPosition: topCenterLead.coverPosition || '50% 50%' }}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-out"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/45 to-transparent flex flex-col justify-end p-5 sm:p-6">
+                        <div className="absolute bottom-0 inset-x-0 h-1/3 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex flex-col justify-end p-5 sm:p-6">
                           <h2 className="text-xl sm:text-2xl md:text-[28px] font-extrabold text-white group-hover:text-orange-300 transition-colors leading-tight drop-shadow-md">
                             {topCenterLead.title}
                           </h2>
@@ -1935,17 +1925,9 @@ export default function App() {
                           <article
                             key={subArt.id}
                             onClick={() => openDetail(subArt)}
-                            className="cursor-pointer group"
+                            className="cursor-pointer group border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 bg-white dark:bg-zinc-900 shadow-xs hover:border-[#CC0000] transition-all flex flex-col justify-between"
                           >
-                            <div className="aspect-[16/10] w-full rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 mb-2.5">
-                              <img
-                                src={subArt.image}
-                                alt={subArt.title}
-                                style={{ objectPosition: subArt.coverPosition || '50% 50%' }}
-                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                              />
-                            </div>
-                            <h3 className="mt-1 text-sm font-bold leading-snug text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 transition-colors line-clamp-3">
+                            <h3 className="text-xs sm:text-sm font-bold leading-snug text-zinc-900 dark:text-zinc-100 group-hover:text-[#CC0000] dark:group-hover:text-red-400 transition-colors line-clamp-3">
                               {subArt.title}
                             </h3>
                           </article>
