@@ -1989,27 +1989,10 @@ export default function App() {
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-out"
                     />
 
-                    {/* Black Gradient Overlay (from bottom to top) */}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex flex-col justify-between p-4 sm:p-6 md:p-8">
-                      {/* Top Bar: Headline Badge & Bookmark Button */}
-                      <div className="flex items-center justify-between">
-                        <span className="bg-[#E64A19] text-white text-[10px] sm:text-xs font-black uppercase px-3 py-1 rounded-md tracking-wider shadow-md">
-                          HEADLINE UTAMA
-                        </span>
-                        <button
-                          onClick={(e) => toggleBookmark(featuredArticle.id, e)}
-                          className={`p-2 rounded-full shadow-md backdrop-blur-md transition-colors ${
-                            bookmarkedIds.includes(featuredArticle.id)
-                              ? 'bg-[#E64A19] text-white'
-                              : 'bg-black/50 text-white hover:bg-black/80'
-                          }`}
-                        >
-                          <Bookmark className="w-4 h-4 sm:w-5 sm:h-5" />
-                        </button>
-                      </div>
-
+                    {/* Black Gradient Overlay (bottom 1/3) */}
+                    <div className="absolute bottom-0 inset-x-0 h-1/3 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex flex-col justify-end p-4 sm:p-6 md:p-8">
                       {/* Bottom Content Overlaid on Cover Image */}
-                      <div className="flex flex-col gap-2 pt-12">
+                      <div className="flex flex-col gap-2">
                         <span className="text-xs font-bold text-orange-400 uppercase tracking-widest">
                           {featuredArticle.category} {featuredArticle.subCategory ? `• ${featuredArticle.subCategory}` : ''}
                         </span>
@@ -2022,12 +2005,6 @@ export default function App() {
                           <span className="font-semibold text-white">{featuredArticle.author}</span>
                           <span>•</span>
                           <span>{featuredArticle.date}</span>
-                          {featuredArticle.timeAgo && (
-                            <>
-                              <span>•</span>
-                              <span>{featuredArticle.timeAgo}</span>
-                            </>
-                          )}
                         </div>
                       </div>
                     </div>
