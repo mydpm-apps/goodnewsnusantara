@@ -2,6 +2,8 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import https from 'https';
+import dns from 'dns';
 import { createClient } from '@supabase/supabase-js';
 import { registerQrisRoutes } from './server/qris/routes.js';
 import { registerCommunityRoutes } from './server/community/routes.js';
@@ -722,29 +724,325 @@ function saveNews(articles: Article[]) {
   }
 }
 
-const LIVE_ARTICLES_API_URL = 'https://gents.my.id/api/articles.php';
+const GNN_ORIGIN_HOST = 'gnn.web.id';
+const GNN_ORIGIN_FALLBACK_DNS = 'merapi.vpshosting.id';
+const GNN_ORIGIN_URL = 'https://goodnewsnusantara.my.id';
 const LIVE_API_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 let liveArticlesCache: { data: Article[]; fetchedAt: number } | null = null;
+const liveArticleDetailCache = new Map<string, { data: Article; fetchedAt: number }>();
+let merapiIpCache: { ip: string; fetchedAt: number } | null = null;
+let gnnSyncBackoffUntil = 0;
 const LIVE_CACHE_TTL_MS = 3 * 60 * 1000;
+const LIVE_DETAIL_CACHE_TTL_MS = 10 * 60 * 1000;
+const LIVE_ERROR_BACKOFF_MS = 5 * 60 * 1000;
+
+function isTlsCertificateError(err: any): boolean {
+  const code = err?.cause?.code || err?.code || '';
+  return (
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'CERT_HAS_EXPIRED' ||
+    String(err?.cause?.message || err?.message || '').toLowerCase().includes('self-signed certificate')
+  );
+}
+
+function cleanArticleHtml(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/\sstyle=(?:"[^"]*"|'[^']*')/gi, '')
+    .replace(/\sclass=(?:"[^"]*"|'[^']*')/gi, '')
+    .replace(/\sdata-[a-z0-9_-]+=(?:"[^"]*"|'[^']*')/gi, '')
+    .trim();
+}
+
+function isFullArticleContent(text?: string): boolean {
+  const clean = (text || '').trim();
+  return clean.length >= 350 && !clean.endsWith('...') && !clean.endsWith('…');
+}
+
+async function resolveMerapiIp(): Promise<string | null> {
+  if (merapiIpCache && Date.now() - merapiIpCache.fetchedAt < 10 * 60 * 1000) {
+    return merapiIpCache.ip;
+  }
+  try {
+    const result = await dns.promises.lookup(GNN_ORIGIN_FALLBACK_DNS, { family: 4 });
+    if (result?.address) {
+      merapiIpCache = { ip: result.address, fetchedAt: Date.now() };
+      return result.address;
+    }
+  } catch {
+    // ignore DNS error
+  }
+  return null;
+}
+
+function httpsJsonRequestToIp(
+  ip: string,
+  pathWithQuery: string,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, any>; timeoutMs?: number } = {}
+): Promise<any | null> {
+  return new Promise((resolve) => {
+    const method = options.method || 'GET';
+    const timeoutMs = options.timeoutMs || 6000;
+    const bodyStr = method === 'POST' && options.body ? JSON.stringify(options.body) : undefined;
+
+    const req = https.request(
+      {
+        host: ip,
+        port: 443,
+        path: pathWithQuery,
+        method,
+        servername: GNN_ORIGIN_HOST,
+        rejectUnauthorized: true,
+        timeout: timeoutMs,
+        headers: {
+          Host: GNN_ORIGIN_HOST,
+          'User-Agent': LIVE_API_USER_AGENT,
+          Accept: 'application/json',
+          Origin: GNN_ORIGIN_URL,
+          Referer: `${GNN_ORIGIN_URL}/`,
+          ...(bodyStr
+            ? {
+                'Content-Type': 'application/json',
+                'Content-Length': String(Buffer.byteLength(bodyStr)),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return resolve(null);
+        }
+        const contentType = String(res.headers['content-type'] || '');
+        if (!contentType.toLowerCase().includes('application/json')) {
+          res.resume();
+          return resolve(null);
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            resolve(parsed);
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+async function requestGnnOriginJson(
+  apiPath: string,
+  params: Record<string, string | number>,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, any>; timeoutMs?: number } = {}
+): Promise<any | null> {
+  const method = options.method || 'GET';
+  const timeoutMs = options.timeoutMs || 6000;
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    search.set(k, String(v));
+  }
+  const pathWithQuery = `${apiPath}?${search.toString()}`;
+
+  // 1. Coba fetch standar ke https://gnn.web.id
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const fetchInit: RequestInit = {
+      method,
+      headers: {
+        'User-Agent': LIVE_API_USER_AGENT,
+        Accept: 'application/json',
+        Origin: GNN_ORIGIN_URL,
+        Referer: `${GNN_ORIGIN_URL}/`,
+        ...(method === 'POST' && options.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      signal: controller.signal,
+    };
+    if (method === 'POST' && options.body) {
+      fetchInit.body = JSON.stringify(options.body);
+    }
+    const response = await fetch(`https://${GNN_ORIGIN_HOST}${pathWithQuery}`, fetchInit);
+    if (response.ok) {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.toLowerCase().includes('application/json')) {
+        return await response.json();
+      }
+    }
+  } catch (e: any) {
+    if (isTlsCertificateError(e)) {
+      return null;
+    }
+    // Lanjut ke fallback DNS merapi.vpshosting.id dengan verifikasi TLS ketat
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // 2. Jika DNS gnn.web.id gagal di container, resolve IP merapi.vpshosting.id
+  // dengan SNI servername: gnn.web.id dan rejectUnauthorized: true (sertifikat Let's Encrypt asli)
+  const ip = await resolveMerapiIp();
+  if (!ip) return null;
+  return await httpsJsonRequestToIp(ip, pathWithQuery, options);
+}
+
+function mapSyncComment(c: any, idx = 0) {
+  return {
+    id: String(c?.id || `c-sync-${Date.now()}-${idx}`),
+    user: String(c?.name || c?.user || c?.author || 'Anonim'),
+    text: String(c?.content || c?.text || c?.comment || ''),
+    time: String(c?.time || c?.time_ago || c?.created_at || 'Terkini'),
+  };
+}
+
+function normalizeCoverUrl(rawImage: string, id: string): string {
+  const trimmed = (rawImage || '').trim();
+  const coverMatch = trimmed.match(/https?:\/\/(?:gents\.my\.id|gnn\.web\.id)\/api\/cover\.php\?id=([^&\s]+)/i);
+  if (coverMatch) {
+    return `/api/cover?id=${encodeURIComponent(decodeURIComponent(coverMatch[1]))}`;
+  }
+  if (trimmed.startsWith('/api/cover?id=')) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  if (id.startsWith('gnn-')) {
+    return `/api/cover?id=${encodeURIComponent(id)}`;
+  }
+  return trimmed || `/api/cover?id=${encodeURIComponent(id)}`;
+}
+
+const coverImageCache = new Map<string, { buf: Buffer; contentType: string; fetchedAt: number }>();
+const COVER_CACHE_TTL_MS = 15 * 60 * 1000;
+const COVER_CACHE_MAX = 120;
+
+function fetchBinaryFromIp(ip: string, pathWithQuery: string, timeoutMs = 7000): Promise<{ buf: Buffer; contentType: string } | null> {
+  return new Promise((resolve) => {
+    const req = https.request(
+      {
+        host: ip,
+        port: 443,
+        path: pathWithQuery,
+        method: 'GET',
+        servername: GNN_ORIGIN_HOST,
+        rejectUnauthorized: true,
+        timeout: timeoutMs,
+        headers: {
+          Host: GNN_ORIGIN_HOST,
+          'User-Agent': LIVE_API_USER_AGENT,
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          Referer: `${GNN_ORIGIN_URL}/`,
+        },
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return resolve(null);
+        }
+        const contentType = String(res.headers['content-type'] || '');
+        if (!contentType.toLowerCase().startsWith('image/')) {
+          res.resume();
+          return resolve(null);
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => resolve({ buf: Buffer.concat(chunks), contentType }));
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+async function fetchCoverImageBuffer(id: string): Promise<{ buf: Buffer; contentType: string } | null> {
+  const cached = coverImageCache.get(id);
+  if (cached && Date.now() - cached.fetchedAt < COVER_CACHE_TTL_MS) {
+    return { buf: cached.buf, contentType: cached.contentType };
+  }
+
+  const pathWithQuery = `/api/cover.php?id=${encodeURIComponent(id)}`;
+  let result: { buf: Buffer; contentType: string } | null = null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`https://${GNN_ORIGIN_HOST}${pathWithQuery}`, {
+      headers: {
+        'User-Agent': LIVE_API_USER_AGENT,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: `${GNN_ORIGIN_URL}/`,
+      },
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.toLowerCase().startsWith('image/')) {
+        const arr = await res.arrayBuffer();
+        result = { buf: Buffer.from(arr), contentType };
+      }
+    }
+  } catch (e: any) {
+    if (isTlsCertificateError(e)) {
+      return null;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!result) {
+    const ip = await resolveMerapiIp();
+    if (ip) {
+      result = await fetchBinaryFromIp(ip, pathWithQuery, 7000);
+    }
+  }
+
+  if (result && result.buf.length > 0) {
+    if (coverImageCache.size >= COVER_CACHE_MAX) {
+      const firstKey = coverImageCache.keys().next().value;
+      if (firstKey) coverImageCache.delete(firstKey);
+    }
+    coverImageCache.set(id, { ...result, fetchedAt: Date.now() });
+  }
+  return result;
+}
 
 function mapLiveApiToArticle(row: any, idx = 0): Article {
-  const id = String(row.id || `gnn-${Date.now()}-${idx}`);
+  const id = String(row.id || row.slug || `gnn-${Date.now()}-${idx}`);
   const rawImage = typeof row.image === 'string' ? row.image.trim() : '';
-  const image = rawImage.startsWith('http')
-    ? rawImage
-    : `https://gents.my.id/api/cover.php?id=${encodeURIComponent(id)}`;
+  const image = normalizeCoverUrl(rawImage, id);
   const rawTags = Array.isArray(row.tags)
     ? row.tags
     : typeof row.tags === 'string' && row.tags.trim()
     ? row.tags.split(',').map((t: string) => t.trim()).filter(Boolean)
     : [];
+  const rawComments = Array.isArray(row.comments) ? row.comments.map((c: any, i: number) => mapSyncComment(c, i)) : [];
+  const rawContent = String(row.content || row.full_content || row.body || row.summary || '');
+  const content = cleanArticleHtml(rawContent);
 
   return {
     id,
     category: String(row.category || 'NASIONAL').toUpperCase() as any,
     subCategory: row.sub_category || row.subCategory || 'TERKINI',
     title: row.title || '',
-    content: row.content || row.summary || '',
+    content,
     image,
     caption: row.caption || '',
     breaking: idx < 3,
@@ -760,65 +1058,169 @@ function mapLiveApiToArticle(row: any, idx = 0): Article {
     keywords: rawTags,
     imageCredit: row.image_credit || row.imageCredit || '',
     likes: Number(row.likes || 0),
-    views: Number(row.views || 0),
-    comments: Array.isArray(row.comments) ? row.comments : [],
+    views: Number(row.views || row.reads || 0),
+    comments: rawComments,
     status: (row.status || 'publish') as any,
     createdAt: row.created_at || row.createdAt,
   };
 }
 
-async function fetchLiveArticlesFromApi(limit = 50): Promise<Article[]> {
-  if (liveArticlesCache && Date.now() - liveArticlesCache.fetchedAt < LIVE_CACHE_TTL_MS && liveArticlesCache.data.length > 0) {
+async function fetchGnnSyncJson(
+  params: Record<string, string | number>,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, any>; timeoutMs?: number } = {}
+): Promise<any | null> {
+  if (Date.now() < gnnSyncBackoffUntil) {
+    return null;
+  }
+
+  const payload = await requestGnnOriginJson('/api/gnn_sync.php', params, options);
+  if (!payload || payload.ok === false || payload.err) {
+    gnnSyncBackoffUntil = Date.now() + LIVE_ERROR_BACKOFF_MS;
+    return null;
+  }
+  gnnSyncBackoffUntil = 0;
+  return payload;
+}
+
+async function fetchLiveArticlesFromApi(limit = 50, offset = 0, category = ''): Promise<Article[]> {
+  const isDefaultQuery = offset === 0 && !category;
+  if (
+    isDefaultQuery &&
+    liveArticlesCache &&
+    Date.now() - liveArticlesCache.fetchedAt < LIVE_CACHE_TTL_MS &&
+    liveArticlesCache.data.length > 0
+  ) {
     return liveArticlesCache.data;
   }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const response = await fetch(`${LIVE_ARTICLES_API_URL}?limit=${limit}`, {
-      headers: {
-        'User-Agent': LIVE_API_USER_AGENT,
-        'Accept': 'application/json',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+  // 1. Utamakan /api/articles.php di gnn.web.id (sertifikat Let's Encrypt valid)
+  let payload = await requestGnnOriginJson(
+    '/api/articles.php',
+    { limit, ...(offset > 0 ? { offset } : {}), ...(category ? { category } : {}) },
+    { method: 'GET', timeoutMs: 6000 }
+  );
 
-    if (!response.ok) return [];
-    const payload = await response.json();
-    const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
-    if (rows.length === 0) return [];
-
-    const mapped = rows.map((row: any, idx: number) => mapLiveApiToArticle(row, idx));
-    liveArticlesCache = { data: mapped, fetchedAt: Date.now() };
-    return mapped;
-  } catch (e) {
-    console.warn('Live GNN API fetch failed, using fallback:', e);
-    return liveArticlesCache?.data || [];
+  // 2. Fallback ke gnn_sync.php bila articles.php tidak merespons
+  if (!payload) {
+    payload = await fetchGnnSyncJson(
+      { action: 'articles', limit, offset, category },
+      { method: 'GET', timeoutMs: 5000 }
+    );
   }
+
+  if (!payload) {
+    return isDefaultQuery ? liveArticlesCache?.data || [] : [];
+  }
+
+  const rows = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.articles)
+    ? payload.articles
+    : Array.isArray(payload)
+    ? payload
+    : [];
+  if (rows.length === 0) return isDefaultQuery ? liveArticlesCache?.data || [] : [];
+
+  const mapped = rows.map((row: any, idx: number) => mapLiveApiToArticle(row, idx));
+  if (isDefaultQuery) {
+    liveArticlesCache = { data: mapped, fetchedAt: Date.now() };
+  }
+  return mapped;
 }
 
-async function fetchLiveArticleDetailFromApi(id: string): Promise<Article | null> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    const response = await fetch(`${LIVE_ARTICLES_API_URL}?id=${encodeURIComponent(id)}`, {
-      headers: {
-        'User-Agent': LIVE_API_USER_AGENT,
-        'Accept': 'application/json',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (!response.ok) return null;
-    const payload = await response.json();
-    const row = Array.isArray(payload?.data) ? payload.data[0] : payload?.data || payload;
-    if (!row || !row.id) return null;
-    return mapLiveApiToArticle(row, 0);
-  } catch {
-    return null;
+async function fetchLiveArticleDetailFromApi(idOrSlug: string, isSlug = false): Promise<Article | null> {
+  const cached = liveArticleDetailCache.get(idOrSlug);
+  if (cached && Date.now() - cached.fetchedAt < LIVE_DETAIL_CACHE_TTL_MS && isFullArticleContent(cached.data.content)) {
+    return cached.data;
   }
+
+  // 1. Utamakan /api/articles.php?id=... (mengembalikan konten lengkap HTML)
+  let payload = await requestGnnOriginJson(
+    '/api/articles.php',
+    isSlug ? { slug: idOrSlug } : { id: idOrSlug },
+    { method: 'GET', timeoutMs: 6000 }
+  );
+
+  let row = payload
+    ? Array.isArray(payload?.data)
+      ? payload.data[0]
+      : payload?.article || payload?.data || payload
+    : null;
+
+  // 2. Jika belum lengkap atau gagal, coba gnn_sync.php?action=article
+  if (!row || !isFullArticleContent(String(row?.content || row?.full_content || row?.body || ''))) {
+    const syncPayload = await fetchGnnSyncJson(
+      {
+        action: 'article',
+        ...(isSlug ? { slug: idOrSlug } : { id: idOrSlug }),
+      },
+      { method: 'GET', timeoutMs: 4500 }
+    );
+    if (syncPayload) {
+      const syncRow = Array.isArray(syncPayload?.data)
+        ? syncPayload.data[0]
+        : syncPayload?.article || syncPayload?.data || syncPayload;
+      if (syncRow && (syncRow.id || syncRow.slug || syncRow.title)) {
+        row = {
+          ...(row || {}),
+          ...syncRow,
+          comments: Array.isArray(syncPayload?.comments)
+            ? syncPayload.comments
+            : Array.isArray(syncRow?.comments)
+            ? syncRow.comments
+            : row?.comments || [],
+        };
+        payload = syncPayload;
+      }
+    }
+  }
+
+  if (!row || (!row.id && !row.slug && !row.title)) return null;
+
+  const mergedComments = Array.isArray(payload?.comments)
+    ? payload.comments
+    : Array.isArray(row?.comments)
+    ? row.comments
+    : [];
+  const mapped = mapLiveApiToArticle({ ...row, comments: mergedComments }, 0);
+  if (isFullArticleContent(mapped.content)) {
+    liveArticleDetailCache.set(idOrSlug, { data: mapped, fetchedAt: Date.now() });
+    if (mapped.id !== idOrSlug) {
+      liveArticleDetailCache.set(mapped.id, { data: mapped, fetchedAt: Date.now() });
+    }
+  }
+  return mapped;
+}
+
+async function syncArticleReadToGnn(articleId: string): Promise<number | null> {
+  const payload = await fetchGnnSyncJson(
+    {
+      action: 'read',
+      article_id: articleId,
+    },
+    { method: 'POST', body: { article_id: articleId }, timeoutMs: 4000 }
+  );
+  if (!payload) return null;
+  const count = Number(payload?.views ?? payload?.reads ?? payload?.data?.views ?? NaN);
+  return Number.isFinite(count) ? count : null;
+}
+
+async function syncArticleLikeToGnn(articleId: string): Promise<number | null> {
+  const payload = await fetchGnnSyncJson(
+    { action: 'like' },
+    { method: 'POST', body: { article_id: articleId }, timeoutMs: 4000 }
+  );
+  if (!payload) return null;
+  const count = Number(payload?.likes ?? payload?.data?.likes ?? NaN);
+  return Number.isFinite(count) ? count : null;
+}
+
+async function syncArticleCommentToGnn(articleId: string, name: string, content: string): Promise<boolean> {
+  const payload = await fetchGnnSyncJson(
+    { action: 'comment' },
+    { method: 'POST', body: { article_id: articleId, name, content }, timeoutMs: 4500 }
+  );
+  return Boolean(payload && payload.success !== false && payload.ok !== false);
 }
 
 async function loadNewsAsync(): Promise<Article[]> {
@@ -826,10 +1228,24 @@ async function loadNewsAsync(): Promise<Article[]> {
   const liveArticles = await fetchLiveArticlesFromApi(50);
 
   if (liveArticles.length > 0) {
-    const localCustom = loadNews().filter((a) => !dummyIds.has(a.id));
-    const liveIds = new Set(liveArticles.map((a) => a.id));
+    const localAll = loadNews();
+    const localById = new Map(localAll.map((a) => [a.id, a]));
+    const localCustom = localAll.filter((a) => !dummyIds.has(a.id));
+    const mergedLive = liveArticles.map((art) => {
+      const existing = localById.get(art.id);
+      if (existing && !isFullArticleContent(art.content) && isFullArticleContent(existing.content)) {
+        return {
+          ...art,
+          content: existing.content,
+          bullets: existing.bullets?.length ? existing.bullets : art.bullets,
+          comments: existing.comments?.length ? existing.comments : art.comments,
+        };
+      }
+      return art;
+    });
+    const liveIds = new Set(mergedLive.map((a) => a.id));
     const combined = [
-      ...liveArticles,
+      ...mergedLive,
       ...localCustom.filter((a) => !liveIds.has(a.id)),
     ];
     saveNews(combined);
@@ -1312,6 +1728,25 @@ app.get('/api/supabase/status', async (req, res) => {
 });
 
 
+// 0. Cover Image Proxy (avoids OpsShield block on gents.my.id/api/cover.php)
+app.get('/api/cover', async (req, res) => {
+  const id = String(req.query.id || '').trim();
+  if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+    return res.status(400).send('Invalid cover id');
+  }
+  try {
+    const img = await fetchCoverImageBuffer(id);
+    if (!img) {
+      return res.status(404).send('Cover not found');
+    }
+    res.setHeader('Content-Type', img.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+    return res.send(img.buf);
+  } catch {
+    return res.status(502).send('Cover unavailable');
+  }
+});
+
 // 1. Get articles (supports ?status=publish|review|draft & ?authorEmail=...)
 app.get('/api/news', async (req, res) => {
   try {
@@ -1342,9 +1777,14 @@ app.get('/api/news', async (req, res) => {
       articles = articles.slice(offset, offset + lim);
     }
 
+    const normalized = articles.map((a) => ({
+      ...a,
+      image: normalizeCoverUrl(a.image, a.id),
+    }));
+
     return res.json({
       success: true,
-      data: articles,
+      data: normalized,
       trendingTopics: TRENDING_TOPICS,
       liveSchedule: LIVE_SCHEDULE
     });
@@ -1352,35 +1792,72 @@ app.get('/api/news', async (req, res) => {
     console.error('Error serving /api/news:', err);
     return res.json({
       success: true,
-      data: loadNews(),
+      data: loadNews().map((a) => ({
+        ...a,
+        image: normalizeCoverUrl(a.image, a.id),
+      })),
       trendingTopics: TRENDING_TOPICS,
       liveSchedule: LIVE_SCHEDULE
     });
   }
 });
 
-// 1b. Get single article detail (full content + bullets)
+// 1b. Get single article detail (full content + bullets + comments)
 app.get('/api/news/:id', async (req, res) => {
   const { id } = req.params;
+  const isSlug = req.query?.by === 'slug';
   try {
-    const liveDetail = await fetchLiveArticleDetailFromApi(id);
+    const liveDetail = await fetchLiveArticleDetailFromApi(id, isSlug);
     if (liveDetail) {
-      return res.json({ success: true, data: liveDetail });
+      return res.json({
+        success: true,
+        data: { ...liveDetail, image: normalizeCoverUrl(liveDetail.image, liveDetail.id) },
+      });
     }
     const articles = await loadNewsAsync();
-    const found = articles.find((a) => a.id === id);
+    const found = articles.find((a) => a.id === id || slugify(a.title) === id);
     if (!found) {
       return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
     }
-    return res.json({ success: true, data: found });
+    return res.json({
+      success: true,
+      data: { ...found, image: normalizeCoverUrl(found.image, found.id) },
+    });
   } catch (err) {
-    const found = loadNews().find((a) => a.id === id);
+    const found = loadNews().find((a) => a.id === id || slugify(a.title) === id);
     if (!found) {
       return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
     }
-    return res.json({ success: true, data: found });
+    return res.json({
+      success: true,
+      data: { ...found, image: normalizeCoverUrl(found.image, found.id) },
+    });
   }
 });
+
+// 1c. Increment read count (syncs to gnn_sync.php?action=read)
+async function handleArticleRead(req: express.Request, res: express.Response) {
+  const id = String(req.params.id || req.query.article_id || req.body?.article_id || '').trim();
+  if (!id) {
+    return res.status(400).json({ success: false, message: 'ID artikel wajib diisi.' });
+  }
+  try {
+    const syncedViews = await syncArticleReadToGnn(id);
+    const articles = await loadNewsAsync();
+    const article = articles.find((a) => a.id === id || slugify(a.title) === id);
+    if (article) {
+      article.views = syncedViews !== null ? syncedViews : (article.views || 0) + 1;
+      await saveNewsItemAsync(article);
+      return res.json({ success: true, views: article.views });
+    }
+    return res.json({ success: true, views: syncedViews ?? 1 });
+  } catch {
+    return res.json({ success: false });
+  }
+}
+
+app.get('/api/news/:id/read', handleArticleRead);
+app.post('/api/news/:id/read', handleArticleRead);
 
 // 2. Create article with workflow status
 app.post('/api/news', async (req, res) => {
@@ -2024,42 +2501,46 @@ app.post('/api/settings/restore', (req, res) => {
   }
 });
 
-// 5. Like article (Requires username in body or header)
+// 5. Like article (supports logged-in toggle & anonymous like, syncs to gnn_sync.php?action=like)
 app.post('/api/news/:id/like', async (req, res) => {
   const articles = await loadNewsAsync();
   const { id } = req.params;
-  const { username } = req.body;
+  const { username } = req.body || {};
 
-  if (!username) {
-    return res.status(401).json({ success: false, message: 'Harus login untuk menyukai artikel.' });
-  }
-
-  const article = articles.find(a => a.id === id);
+  const article = articles.find((a) => a.id === id || slugify(a.title) === id);
   if (!article) {
     return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
   }
 
-  // Update user likes history
-  const users = await loadUsersAsync();
-  const user = users.find(u => u.username.toLowerCase() === username.toLowerCase());
-  let userLiked = false;
-
-  if (user) {
-    user.likedArticles = user.likedArticles || [];
-    const idx = user.likedArticles.indexOf(id);
-    if (idx === -1) {
-      user.likedArticles.push(id);
-      article.likes = (article.likes || 0) + 1;
-      userLiked = true;
+  let userLiked = true;
+  if (username) {
+    const users = await loadUsersAsync();
+    const user = users.find((u) => u.username.toLowerCase() === String(username).toLowerCase());
+    if (user) {
+      user.likedArticles = user.likedArticles || [];
+      const idx = user.likedArticles.indexOf(article.id);
+      if (idx === -1) {
+        user.likedArticles.push(article.id);
+        article.likes = (article.likes || 0) + 1;
+        userLiked = true;
+      } else {
+        user.likedArticles.splice(idx, 1);
+        article.likes = Math.max(0, (article.likes || 1) - 1);
+        userLiked = false;
+      }
+      await saveUserAsync(user);
     } else {
-      user.likedArticles.splice(idx, 1);
-      article.likes = Math.max(0, (article.likes || 1) - 1);
-      userLiked = false;
+      article.likes = (article.likes || 0) + 1;
     }
-    await saveUserAsync(user);
   } else {
     article.likes = (article.likes || 0) + 1;
-    userLiked = true;
+  }
+
+  if (userLiked) {
+    const syncedLikes = await syncArticleLikeToGnn(article.id);
+    if (syncedLikes !== null) {
+      article.likes = syncedLikes;
+    }
   }
 
   await saveNewsItemAsync(article);
@@ -2451,17 +2932,19 @@ app.get('/api/users/:username/likes', async (req, res) => {
   });
 });
 
-// 6. Comment on article (1 data sync dengan feed Gents artikel)
+// 6. Comment on article (1 data sync dengan feed Gents artikel & gnn_sync.php?action=comment)
 app.post('/api/news/:id/comment', async (req, res) => {
   const articles = await loadNewsAsync();
   const { id } = req.params;
-  const { user, username, text } = req.body;
+  const { user, name, username, text, content } = req.body || {};
+  const effectiveUser = String(user || name || 'Anonim').trim() || 'Anonim';
+  const effectiveText = String(text || content || '').trim();
 
-  if (!user || !text) {
-    return res.status(400).json({ success: false, message: 'Nama dan komentar wajib diisi.' });
+  if (!effectiveText) {
+    return res.status(400).json({ success: false, message: 'Isi komentar wajib diisi.' });
   }
 
-  const article = articles.find(a => a.id === id);
+  const article = articles.find((a) => a.id === id || slugify(a.title) === id);
   if (!article) {
     return res.status(404).json({ success: false, message: 'Artikel tidak ditemukan.' });
   }
@@ -2469,14 +2952,17 @@ app.post('/api/news/:id/comment', async (req, res) => {
   const commentId = 'c-' + Date.now();
   const newComment = {
     id: commentId,
-    user,
-    text,
+    user: effectiveUser,
+    text: effectiveText,
     time: 'Baru saja'
   };
 
   article.comments = article.comments || [];
   article.comments.unshift(newComment);
   await saveNewsItemAsync(article);
+
+  // Sync komentar ke gnn_sync.php
+  syncArticleCommentToGnn(article.id, effectiveUser, effectiveText).catch(() => {});
 
   // Sinkronkan komentar ini ke feed Gents artikel terkait
   try {
@@ -2489,11 +2975,11 @@ app.post('/api/news/:id/comment', async (req, res) => {
     const replyFeed: FeedItem = {
       id: commentId,
       type: 'reply',
-      author: user,
-      author_username: (username || slugify(user) || 'pembaca').toLowerCase(),
+      author: effectiveUser,
+      author_username: (username || slugify(effectiveUser) || 'pembaca').toLowerCase(),
       author_avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
       author_role: 'sahabat',
-      content: text,
+      content: effectiveText,
       likes: [],
       reposts: [],
       reply_to_id: articleFeed.id,
@@ -2964,51 +3450,272 @@ const PORT = Number.isFinite(cliPort)
   ? envPort
   : Number(process.env.DEFAULT_APP_PORT || 3000);
 
-// Dynamic XML Sitemap untuk Google Search Console (Gents, Gents Platform, Aplikasi Gents & Artikel)
-app.get('/sitemap.xml', async (req, res) => {
-  try {
-    const protocol = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-    const host = req.get('host') || 'gnn.web.id';
-    const baseUrl = `${protocol}://${host}`;
-    const today = new Date().toISOString().split('T')[0];
+// Dynamic XML Sitemap Index & Child Sitemaps (Google Search Console / Google News)
+const SITEMAP_INDEX_CATEGORIES: string[] = [
+  'berita',
+  'hukum',
+  'ekobis',
+  'saintek',
+  'lingkungan',
+  'sosial',
+  '0',
+  '1',
+  'mom-baby',
+];
 
-    const staticUrls = [
-      { loc: `${baseUrl}/`, priority: '1.0', changefreq: 'daily' },
-      { loc: `${baseUrl}/#/feeds`, priority: '0.9', changefreq: 'hourly' },
-      { loc: `${baseUrl}/#/gentsight`, priority: '0.8', changefreq: 'weekly' },
-      { loc: `${baseUrl}/#/tentang-kami`, priority: '0.6', changefreq: 'monthly' },
-      { loc: `${baseUrl}/#/hubungi-kami`, priority: '0.6', changefreq: 'monthly' },
+const SITEMAP_CATEGORY_KEYWORDS: Record<string, string[]> = {
+  berita: ['berita', 'internasional', 'nasional', 'daerah', 'politik'],
+  hukum: ['hukum', 'peradilan', 'kebijakan', 'aktivis', 'kriminal', 'investigasi'],
+  ekobis: [
+    'ekobis',
+    'ekonomi',
+    'industri',
+    'bisnis & umkm',
+    'keuangan',
+    'perekonomian',
+    'investasi',
+    'ketenagakerjaan',
+  ],
+  saintek: ['saintek', 'pendidikan', 'teknologi', 'riset & sains', 'inovasi', 'antariksa'],
+  lingkungan: [
+    'lingkungan',
+    'konservasi',
+    'iklim',
+    'energi & ebt',
+    'maritim',
+    'kehutanan',
+    'satwa & biodiversitas',
+    'bencana',
+  ],
+  sosial: ['sosial', 'inspirasi', 'kemanusiaan', 'budaya & tradisi', 'sejarah', 'seni & sastra'],
+  '0': [
+    'lifestyle',
+    'religi',
+    'pariwisata',
+    'olahraga',
+    'kuliner',
+    'film',
+    'musik',
+    'fiksi',
+    'kesehatan',
+    'entertainment',
+    'game',
+  ],
+  lifestyle: [
+    'lifestyle',
+    'religi',
+    'pariwisata',
+    'olahraga',
+    'kuliner',
+    'film',
+    'musik',
+    'fiksi',
+    'kesehatan',
+    'entertainment',
+    'game',
+  ],
+  '1': ['her', 'kecantikan', 'fashion', 'karier wanita', 'kesehatan wanita', 'inspirasi perempuan'],
+  her: ['her', 'kecantikan', 'fashion', 'karier wanita', 'kesehatan wanita', 'inspirasi perempuan'],
+  'mom-baby': [
+    'mom & baby',
+    'mom-baby',
+    'kehamilan',
+    'parenting',
+    'tumbuh kembang',
+    'gizi anak',
+    'kesehatan ibu & anak',
+  ],
+};
+
+function getSitemapBaseUrl(req: express.Request): string {
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const protocol = (Array.isArray(protoHeader) ? protoHeader[0] : protoHeader || req.protocol || 'https')
+    .split(',')[0]
+    .trim();
+  const host = req.get('host') || 'gents.my.id';
+  return `${protocol}://${host}`;
+}
+
+function formatIsoWithOffset(dateInput?: string | number | Date, offsetMinutes = 7 * 60): string {
+  const parsed = dateInput ? new Date(dateInput) : new Date();
+  const d = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  const shifted = new Date(d.getTime() + offsetMinutes * 60 * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absOffset = Math.abs(offsetMinutes);
+  const offsetHours = pad(Math.floor(absOffset / 60));
+  const offsetMins = pad(absOffset % 60);
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(
+    shifted.getUTCHours()
+  )}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}${sign}${offsetHours}:${offsetMins}`;
+}
+
+function wrapCdata(value: string): string {
+  const safe = String(value ?? '').replace(/\]\]>/g, ']]]]><![CDATA[>');
+  return `<![CDATA[ ${safe} ]]>`;
+}
+
+function escapeXml(value: string): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function isArticlePublished(a: any): boolean {
+  return !a.status || ['publish', 'published', 'active'].includes(String(a.status).toLowerCase());
+}
+
+function articleMatchesCategory(a: any, categoryKey: string): boolean {
+  const keywords = SITEMAP_CATEGORY_KEYWORDS[categoryKey];
+  if (!keywords) return false;
+  const fields = [a.category, a.subCategory, a.subcategory, ...(Array.isArray(a.tags) ? a.tags : [])]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase().trim());
+  return fields.some((val) => keywords.some((kw) => val === kw || val.includes(kw)));
+}
+
+async function loadArticlesForSitemap(): Promise<any[]> {
+  try {
+    return await Promise.race([
+      loadNewsAsync(),
+      new Promise<any[]>((resolve) => setTimeout(() => resolve(loadNews()), 3000)),
+    ]);
+  } catch {
+    return loadNews();
+  }
+}
+
+async function renderSitemapIndex(req: express.Request, res: express.Response) {
+  try {
+    const baseUrl = getSitemapBaseUrl(req);
+    const nowIso = formatIsoWithOffset(new Date());
+    const articles = (await loadArticlesForSitemap()).filter(isArticlePublished);
+
+    const getLatestForCategory = (categoryKey: string): string => {
+      let latestMs = 0;
+      for (const a of articles) {
+        if (!articleMatchesCategory(a, categoryKey)) continue;
+        const ts = new Date(a.updatedAt || a.createdAt || 0).getTime();
+        if (Number.isFinite(ts) && ts > latestMs) latestMs = ts;
+      }
+      return latestMs > 0 ? formatIsoWithOffset(latestMs) : nowIso;
+    };
+
+    const entries = [
+      ...SITEMAP_INDEX_CATEGORIES.map((cat) => ({
+        loc: `${baseUrl}/${cat}/sitemap_news.xml`,
+        lastmod: getLatestForCategory(cat),
+      })),
+      {
+        loc: `${baseUrl}/sitemap_pages.xml`,
+        lastmod: nowIso,
+      },
     ];
 
-    const articles = await loadNewsAsync();
-    const published = articles.filter(
-      (a) => !a.status || ['publish', 'published', 'active'].includes(String(a.status).toLowerCase())
-    );
-
-    const articleUrls = published.map((a) => {
-      const username = (a.authorEmail || '').split('@')[0].toLowerCase() || slugify(a.author || 'redaksi');
-      const slug = slugify(a.title || a.id);
-      const lastmod = (a.updatedAt || a.createdAt || today).split('T')[0];
-      return {
-        loc: `${baseUrl}/#/${username}/${slug}`,
-        lastmod,
-        priority: '0.8',
-        changefreq: 'weekly',
-      };
-    });
-
-    const allUrls = [...staticUrls, ...articleUrls];
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${allUrls
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${entries
   .map(
-    (u: any) => `  <url>
-    <loc>${u.loc}</loc>
-    <lastmod>${u.lastmod || today}</lastmod>
-    <changefreq>${u.changefreq}</changefreq>
-    <priority>${u.priority}</priority>
+    (entry) => `  <sitemap>
+    <loc>${wrapCdata(entry.loc)}</loc>
+    <lastmod>${wrapCdata(entry.lastmod)}</lastmod>
+  </sitemap>`
+  )
+  .join('\n')}
+</sitemapindex>`;
+
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(xml);
+  } catch (err) {
+    console.error('Sitemap index generation error:', err);
+    res
+      .status(500)
+      .setHeader('Content-Type', 'application/xml; charset=utf-8')
+      .send('<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></sitemapindex>');
+  }
+}
+
+app.get('/sitemap', renderSitemapIndex);
+app.get('/sitemap.xml', renderSitemapIndex);
+
+app.get('/sitemap_pages.xml', (req, res) => {
+  const baseUrl = getSitemapBaseUrl(req);
+  const lastmod = formatIsoWithOffset(new Date());
+  const staticPages = [
+    { path: '/', priority: '1.0', changefreq: 'daily' },
+    { path: '/#/feeds', priority: '0.9', changefreq: 'hourly' },
+    { path: '/#/gentsight', priority: '0.8', changefreq: 'weekly' },
+    { path: '/#/tentang-kami', priority: '0.6', changefreq: 'monthly' },
+    { path: '/#/pedoman-media-siber', priority: '0.5', changefreq: 'yearly' },
+    { path: '/#/kebijakan-privasi', priority: '0.5', changefreq: 'yearly' },
+    { path: '/#/aturan-layanan', priority: '0.5', changefreq: 'yearly' },
+    { path: '/#/karir', priority: '0.5', changefreq: 'monthly' },
+    { path: '/#/hubungi-kami', priority: '0.6', changefreq: 'monthly' },
+  ];
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${staticPages
+  .map(
+    (p) => `  <url>
+    <loc>${wrapCdata(`${baseUrl}${p.path}`)}</loc>
+    <lastmod>${wrapCdata(lastmod)}</lastmod>
+    <changefreq>${p.changefreq}</changefreq>
+    <priority>${p.priority}</priority>
   </url>`
   )
+  .join('\n')}
+</urlset>`;
+
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(xml);
+});
+
+app.get('/:category/sitemap_news.xml', async (req, res) => {
+  try {
+    const categoryKey = String(req.params.category || '').toLowerCase().trim();
+    if (!SITEMAP_CATEGORY_KEYWORDS[categoryKey]) {
+      return res
+        .status(404)
+        .setHeader('Content-Type', 'application/xml; charset=utf-8')
+        .send(
+          '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"></urlset>'
+        );
+    }
+
+    const baseUrl = getSitemapBaseUrl(req);
+    const articles = (await loadArticlesForSitemap()).filter(
+      (a) => isArticlePublished(a) && articleMatchesCategory(a, categoryKey)
+    );
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+${articles
+  .map((a) => {
+    const username =
+      (a.authorEmail || '').split('@')[0].toLowerCase() || slugify(a.author || 'redaksi');
+    const slug = slugify(a.title || a.id);
+    const loc = `${baseUrl}/#/${username}/${slug}`;
+    const pubDate = formatIsoWithOffset(a.createdAt || a.updatedAt);
+    const lastmod = formatIsoWithOffset(a.updatedAt || a.createdAt);
+    return `  <url>
+    <loc>${wrapCdata(loc)}</loc>
+    <lastmod>${wrapCdata(lastmod)}</lastmod>
+    <news:news>
+      <news:publication>
+        <news:name>Good News Nusantara</news:name>
+        <news:language>id</news:language>
+      </news:publication>
+      <news:publication_date>${escapeXml(pubDate)}</news:publication_date>
+      <news:title>${wrapCdata(String(a.title || 'Berita'))}</news:title>
+    </news:news>
+  </url>`;
+  })
   .join('\n')}
 </urlset>`;
 
@@ -3016,8 +3723,13 @@ ${allUrls
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(xml);
   } catch (err) {
-    console.error('Sitemap generation error:', err);
-    res.status(500).send('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>');
+    console.error('Category sitemap generation error:', err);
+    res
+      .status(500)
+      .setHeader('Content-Type', 'application/xml; charset=utf-8')
+      .send(
+        '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"></urlset>'
+      );
   }
 });
 

@@ -5,7 +5,7 @@
 // ============================================================
 
 const IDB_NAME    = 'gnn-local-cache';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const STORE_NAME  = 'cache-entries';
 
 // TTL default per tipe data
@@ -31,10 +31,11 @@ function openDB(): Promise<IDBDatabase> {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = (e.target as IDBOpenDBRequest).result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-        store.createIndex('expiresAt', 'expiresAt', { unique: false });
+      if (db.objectStoreNames.contains(STORE_NAME)) {
+        db.deleteObjectStore(STORE_NAME);
       }
+      const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+      store.createIndex('expiresAt', 'expiresAt', { unique: false });
     };
     req.onsuccess = (e) => {
       _db = (e.target as IDBOpenDBRequest).result;

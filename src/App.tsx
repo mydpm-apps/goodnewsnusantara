@@ -20,6 +20,7 @@ import {
   Play,
   Camera,
   Check,
+  Link2,
   Menu,
   ChevronDown,
   RefreshCw,
@@ -218,7 +219,15 @@ export default function App() {
   const [shareGentMessage, setShareGentMessage] = useState<string>('');
   const [sharingToGent, setSharingToGent] = useState<boolean>(false);
   const [shareGentSuccess, setShareGentSuccess] = useState<boolean>(false);
+  const [loadingFullArticle, setLoadingFullArticle] = useState<boolean>(false);
+  const [fullArticleFailed, setFullArticleFailed] = useState<boolean>(false);
+  const [fullArticleRetryKey, setFullArticleRetryKey] = useState<number>(0);
   const articleCommentsRef = useRef<HTMLDivElement>(null);
+
+  const isArticleContentTruncated = (text?: string) => {
+    const clean = (text || '').trim();
+    return !clean || clean.length < 350 || clean.endsWith('...') || clean.endsWith('…');
+  };
 
   // Sinkronkan status & jumlah repost saat membuka Detail Artikel
   useEffect(() => {
@@ -240,6 +249,118 @@ export default function App() {
       })
       .catch(() => {});
   }, [detailArticle?.id, studioUser]);
+
+  // Ambil konten lengkap & komentar dari backend atau langsung via CORS gnn_sync.php
+  useEffect(() => {
+    if (activeTab !== 'detail' || !detailArticle?.id) return;
+    const currentId = detailArticle.id;
+    const currentSlug = slugify(detailArticle.title || currentId);
+    const currentContent = (detailArticle.content || '').trim();
+    if (!isArticleContentTruncated(currentContent) && fullArticleRetryKey === 0) {
+      setLoadingFullArticle(false);
+      setFullArticleFailed(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingFullArticle(true);
+    setFullArticleFailed(false);
+
+    const mapSyncComments = (rawComments: any[]) =>
+      rawComments.map((c: any, idx: number) => ({
+        id: String(c?.id || `c-sync-${Date.now()}-${idx}`),
+        user: String(c?.name || c?.user || c?.author || 'Anonim'),
+        text: String(c?.content || c?.text || c?.comment || ''),
+        time: String(c?.time || c?.time_ago || c?.created_at || 'Terkini'),
+      }));
+
+    const applyFullData = (patch: Partial<Article>) => {
+      if (cancelled) return;
+      setDetailArticle((prev) => (prev && prev.id === currentId ? { ...prev, ...patch } : prev));
+      setArticles((prev) => prev.map((a) => (a.id === currentId ? { ...a, ...patch } : a)));
+    };
+
+    const loadFullContent = async () => {
+      // 1. Coba backend proxy /api/news/:id terlebih dahulu
+      try {
+        const res = await fetch(`/api/news/${encodeURIComponent(currentId)}`);
+        if (res.ok) {
+          const payload = await res.json();
+          const data = payload?.data;
+          if (data?.content && !isArticleContentTruncated(data.content)) {
+            applyFullData({
+              content: data.content,
+              ...(Array.isArray(data.comments) && data.comments.length > 0 ? { comments: data.comments } : {}),
+              ...(Array.isArray(data.bullets) && data.bullets.length > 0 ? { bullets: data.bullets } : {}),
+            });
+            if (!cancelled) setLoadingFullArticle(false);
+            return;
+          }
+        }
+      } catch {
+        // Lanjut ke fetch langsung CORS gnn_sync.php
+      }
+
+      // 2. Fallback langsung dari browser ke API publik artikel
+      const syncUrls = [
+        `https://gnn.web.id/api/articles.php?id=${encodeURIComponent(currentId)}`,
+        `https://gents.my.id/api/articles.php?id=${encodeURIComponent(currentId)}`,
+        `https://gnn.web.id/api/gnn_sync.php?action=article&id=${encodeURIComponent(currentId)}`,
+        `https://gnn.web.id/api/gnn_sync.php?action=article&slug=${encodeURIComponent(currentSlug)}`,
+        `https://gents.my.id/api/gnn_sync.php?action=article&id=${encodeURIComponent(currentId)}`,
+        `https://gents.my.id/api/gnn_sync.php?action=article&slug=${encodeURIComponent(currentSlug)}`,
+      ];
+
+      for (const url of syncUrls) {
+        if (cancelled) return;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4500);
+        try {
+          const res = await fetch(url, {
+            signal: controller.signal,
+          });
+          if (!res.ok) continue;
+          const contentType = res.headers.get('content-type') || '';
+          if (!contentType.toLowerCase().includes('application/json')) continue;
+          const payload = await res.json();
+          const row = Array.isArray(payload?.data)
+            ? payload.data[0]
+            : payload?.article || payload?.data || payload;
+          const fullText = String(row?.content || row?.body || row?.full_content || row?.summary || '').trim();
+          const rawComments = Array.isArray(payload?.comments)
+            ? payload.comments
+            : Array.isArray(row?.comments)
+            ? row.comments
+            : [];
+          if (fullText && fullText.length > currentContent.length) {
+            applyFullData({
+              content: fullText,
+              ...(rawComments.length > 0 ? { comments: mapSyncComments(rawComments) } : {}),
+              ...(Array.isArray(row?.bullets) && row.bullets.length > 0 ? { bullets: row.bullets } : {}),
+            });
+            if (!cancelled) setLoadingFullArticle(false);
+            return;
+          }
+        } catch {
+          // Coba endpoint berikutnya
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (!cancelled) {
+        setLoadingFullArticle(false);
+        if (isArticleContentTruncated(currentContent)) {
+          setFullArticleFailed(true);
+        }
+      }
+    };
+
+    loadFullContent();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, detailArticle?.id, fullArticleRetryKey]);
 
   // Story & Social Card Render Creator State
   const [storyArticle, setStoryArticle] = useState<Article | null>(null);
@@ -824,17 +945,15 @@ export default function App() {
     window.location.hash = `#/${username}/${slug}`;
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
-    if (!art.content || art.content.length < 350 || art.content.trim().endsWith('...')) {
-      fetch(`/api/news/${encodeURIComponent(art.id)}`)
-        .then((r) => r.json())
-        .then((res) => {
-          if (res?.success && res?.data?.content) {
-            setDetailArticle((prev) => (prev && prev.id === art.id ? { ...prev, ...res.data } : prev));
-            setArticles((prev) => prev.map((a) => (a.id === art.id ? { ...a, ...res.data } : a)));
-          }
-        })
-        .catch(() => {});
-    }
+    fetch(`/api/news/${encodeURIComponent(art.id)}/read`, { method: 'POST' })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.success && typeof res.views === 'number') {
+          setDetailArticle((prev) => (prev && prev.id === art.id ? { ...prev, views: res.views } : prev));
+          setArticles((prev) => prev.map((a) => (a.id === art.id ? { ...a, views: res.views } : a)));
+        }
+      })
+      .catch(() => {});
   };
 
   // Navigate to author profile with /#/profil/:username format
@@ -1103,24 +1222,77 @@ export default function App() {
   });
 
   const featuredArticle = articles.find(a => a.featured) || articles[0];
-  const sideArticles = articles.filter(a => a.id !== featuredArticle?.id).slice(0, 4);
-  const popularArticles = [...articles].sort((a, b) => (b.views || 0) - (a.views || 0)).slice(0, 5);
   const breakingArticles = articles.filter(a => a.breaking);
 
-  const topTerbaruArticles = articles.slice(0, 4);
+  // Ordered deduplication across Home Portal sections so no article repeats between sections
+  const usedHomeIds = new Set<string>();
+  const takeUnique = (source: Article[], count: number): Article[] => {
+    const out: Article[] = [];
+    for (const a of source) {
+      if (out.length >= count) break;
+      if (!a || usedHomeIds.has(a.id)) continue;
+      usedHomeIds.add(a.id);
+      out.push(a);
+    }
+    return out;
+  };
+  const sortedByViews = [...articles].sort((a, b) => (b.views || 0) - (a.views || 0));
+
+  // Section 1: Top 3-Column Editorial Spotlight
+  const topTerbaruArticles = takeUnique(articles, 4);
   const topTrendingArticles = (() => {
-    const picked = popularArticles.filter(a => !topTerbaruArticles.some(t => t.id === a.id));
-    const fill = articles.filter(a => !topTerbaruArticles.some(t => t.id === a.id) && !picked.some(p => p.id === a.id));
-    return [...picked, ...fill].slice(0, 3);
+    const fromPopular = takeUnique(sortedByViews, 3);
+    if (fromPopular.length < 3) {
+      return [...fromPopular, ...takeUnique(articles, 3 - fromPopular.length)];
+    }
+    return fromPopular;
   })();
-  const topUsedIds = new Set([...topTerbaruArticles, ...topTrendingArticles].map(a => a.id));
-  const topCenterPool = articles.filter(a => !topUsedIds.has(a.id));
-  const topCenterLead = topCenterPool[0] || featuredArticle;
-  const topCenterSubs = (
-    topCenterPool.length > 1
-      ? topCenterPool.slice(1, 3)
-      : articles.filter(a => a.id !== topCenterLead?.id).slice(0, 2)
-  );
+  const topCenterLead = takeUnique(articles, 1)[0] || featuredArticle;
+  const topCenterSubs = takeUnique(articles, 2);
+
+  // Section 2: Signature Hero Grid
+  const heroFeaturedArticle = takeUnique(
+    featuredArticle && !usedHomeIds.has(featuredArticle.id) ? [featuredArticle, ...articles] : articles,
+    1
+  )[0];
+  const sideArticles = takeUnique(articles, 4);
+
+  // Section 3 (Sidebar): Terpopuler
+  const popularArticles = (() => {
+    const fromPopular = takeUnique(sortedByViews, 5);
+    if (fromPopular.length < 5) {
+      return [...fromPopular, ...takeUnique(articles, 5 - fromPopular.length)];
+    }
+    return fromPopular;
+  })();
+
+  // Section 3 (Sidebar): Category News Blocks (mutually unique across blocks & prior sections)
+  const homeCategoryGroups = [
+    { key: 'EKONOMI', label: 'EKONOMI & BISNIS', subFilter: ['Ekonomi', 'Bisnis', 'Investasi', 'Kemandirian Pangan', 'Ekobis'] },
+    { key: 'SAINTEK', label: 'PENDIDIKAN & SAINTEK', subFilter: ['Pendidikan', 'Teknologi', 'Saintek', 'Inovasi Pertanian'] },
+    { key: 'BUDAYA', label: 'BUDAYA & PARIWISATA', subFilter: ['Budaya', 'Pariwisata', 'Warisan Nusantara', 'Desa Wisata', 'Konservasi Fauna', 'Sosial', 'Lifestyle'] },
+  ].map((catGroup) => {
+    const matched = articles.filter(
+      (a) =>
+        !usedHomeIds.has(a.id) &&
+        (a.category === catGroup.key ||
+          a.category === catGroup.label ||
+          (a.subCategory && catGroup.subFilter.some((sf) => a.subCategory?.toLowerCase().includes(sf.toLowerCase()))) ||
+          catGroup.subFilter.some((sf) => a.category.toLowerCase().includes(sf.toLowerCase())))
+    );
+    return {
+      ...catGroup,
+      displayList: takeUnique(matched, 3),
+    };
+  });
+
+  // Section 3 (Main Feed): Berita Terkini (only remaining unused articles on default Home view)
+  const homeFeedArticles = (selectedCategory === 'SEMUA' && !searchQuery)
+    ? (() => {
+        const remaining = filteredArticles.filter((a) => !usedHomeIds.has(a.id));
+        return remaining.length > 0 ? remaining : filteredArticles;
+      })()
+    : filteredArticles;
 
   const CATEGORIES = [
     'SEMUA',
@@ -1972,20 +2144,20 @@ export default function App() {
             )}
 
             {/* A. SIGNATURE HERO GRID (CNN INDONESIA HEADLINE UTAMA) */}
-            {selectedCategory === 'SEMUA' && !searchQuery && featuredArticle && (
+            {selectedCategory === 'SEMUA' && !searchQuery && heroFeaturedArticle && (
               <section className="border-b border-zinc-200 dark:border-zinc-800 pb-8">
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
                   
                   {/* Lead Headline Story (8 columns) - Overlay Title on Cover with Gradient */}
                   <div
-                    onClick={() => openDetail(featuredArticle)}
+                    onClick={() => openDetail(heroFeaturedArticle)}
                     className="lg:col-span-8 cursor-pointer group relative aspect-video sm:aspect-16/9 w-full overflow-hidden rounded-xl bg-zinc-900 shadow-md border border-zinc-200 dark:border-zinc-800"
                   >
                     {/* Cover Image */}
                     <img
-                      src={featuredArticle.image}
-                      alt={featuredArticle.title}
-                      style={{ objectPosition: featuredArticle.coverPosition || '50% 50%' }}
+                      src={heroFeaturedArticle.image}
+                      alt={heroFeaturedArticle.title}
+                      style={{ objectPosition: heroFeaturedArticle.coverPosition || '50% 50%' }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-out"
                     />
 
@@ -1994,17 +2166,17 @@ export default function App() {
                       {/* Bottom Content Overlaid on Cover Image */}
                       <div className="flex flex-col gap-2">
                         <span className="text-xs font-bold text-orange-400 uppercase tracking-widest">
-                          {featuredArticle.category} {featuredArticle.subCategory ? `• ${featuredArticle.subCategory}` : ''}
+                          {heroFeaturedArticle.category} {heroFeaturedArticle.subCategory ? `• ${heroFeaturedArticle.subCategory}` : ''}
                         </span>
 
                         <h1 className="text-xl sm:text-2xl md:text-3xl lg:text-4xl font-extrabold text-white group-hover:text-orange-300 transition-colors tracking-tight leading-snug drop-shadow-md">
-                          {featuredArticle.title}
+                          {heroFeaturedArticle.title}
                         </h1>
 
                         <div className="flex items-center gap-2 text-xs text-zinc-300 font-medium pt-1">
-                          <span className="font-semibold text-white">{featuredArticle.author}</span>
+                          <span className="font-semibold text-white">{heroFeaturedArticle.author}</span>
                           <span>•</span>
-                          <span>{featuredArticle.date}</span>
+                          <span>{heroFeaturedArticle.date}</span>
                         </div>
                       </div>
                     </div>
@@ -2072,11 +2244,11 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="text-xs text-zinc-500 dark:text-zinc-400 font-medium">
-                    Menampilkan {filteredArticles.length} artikel
+                    Menampilkan {homeFeedArticles.length} artikel
                   </span>
                 </div>
 
-                {filteredArticles.length === 0 && filteredVideos.length === 0 ? (
+                {homeFeedArticles.length === 0 && filteredVideos.length === 0 ? (
                   <div className="text-center py-16 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded">
                     <p className="text-sm font-bold text-zinc-600 dark:text-zinc-300">
                       Tidak ada berita atau video ditemukan untuk kata kunci "{searchQuery}".
@@ -2094,7 +2266,7 @@ export default function App() {
                 ) : (
                   <div className="space-y-4">
                     <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
-                      {(selectedCategory === 'SEMUA' && !searchQuery ? filteredArticles.slice(0, visibleCount) : filteredArticles).map((art) => (
+                      {(selectedCategory === 'SEMUA' && !searchQuery ? homeFeedArticles.slice(0, visibleCount) : homeFeedArticles).map((art) => (
                         <article
                           key={art.id}
                           onClick={() => openDetail(art)}
@@ -2135,7 +2307,7 @@ export default function App() {
                       ))}
                     </div>
 
-                    {selectedCategory === 'SEMUA' && !searchQuery && visibleCount < filteredArticles.length && (
+                    {selectedCategory === 'SEMUA' && !searchQuery && visibleCount < homeFeedArticles.length && (
                       <div className="pt-6 text-center border-t border-zinc-200 dark:border-zinc-800">
                         <button
                           onClick={() => setVisibleCount((prev) => prev + 6)}
@@ -2193,19 +2365,8 @@ export default function App() {
                 </div>
 
                 {/* 2. CATEGORY NEWS BLOCKS (Ekonomi, Pendidikan, Budaya & Pariwisata) */}
-                {[
-                  { key: 'EKONOMI', label: 'EKONOMI & BISNIS', subFilter: ['Ekonomi', 'Bisnis', 'Investasi', 'Kemandirian Pangan'] },
-                  { key: 'SAINTEK', label: 'PENDIDIKAN & SAINTEK', subFilter: ['Pendidikan', 'Teknologi', 'Saintek', 'Inovasi Pertanian'] },
-                  { key: 'BUDAYA', label: 'BUDAYA & PARIWISATA', subFilter: ['Budaya', 'Pariwisata', 'Warisan Nusantara', 'Desa Wisata', 'Konservasi Fauna'] },
-                ].map((catGroup) => {
-                  const matched = articles.filter(
-                    (a) =>
-                      a.category === catGroup.key ||
-                      a.category === catGroup.label ||
-                      (a.subCategory && catGroup.subFilter.some((sf) => a.subCategory?.toLowerCase().includes(sf.toLowerCase()))) ||
-                      catGroup.subFilter.some((sf) => a.category.toLowerCase().includes(sf.toLowerCase()))
-                  );
-                  const displayList = matched.slice(0, 3);
+                {homeCategoryGroups.map((catGroup) => {
+                  const displayList = catGroup.displayList;
                   if (displayList.length === 0) return null;
 
                   const firstArt = displayList[0];
@@ -2341,7 +2502,7 @@ export default function App() {
               {/* ==================== 3. BAR TOMBOL AKSI (TANPA GARIS OUTLINE BORDER, SANGAT RAPI) ==================== */}
               <div className="flex flex-wrap items-center justify-between gap-3 py-1 text-xs">
                 
-                {/* Left group: 1. Like, 2. Komentar, 3. Repost, 4. Bagikan ke Gents Message, 5. Render */}
+                {/* Left group: 1. Like */}
                 <div className="flex flex-wrap items-center gap-2">
                   {/* 1. Icon Like */}
                   <button
@@ -2351,59 +2512,6 @@ export default function App() {
                   >
                     <ThumbsUp className="w-4 h-4 text-[#CC0000]" />
                     <span>Suka ({detailArticle.likes})</span>
-                  </button>
-
-                  {/* 2. Icon Komentar */}
-                  <button
-                    onClick={() => articleCommentsRef.current?.scrollIntoView({ behavior: 'smooth' })}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-zinc-100 dark:bg-zinc-800/90 hover:bg-orange-50 dark:hover:bg-orange-950/40 text-zinc-800 dark:text-zinc-200 hover:text-[#E64A19] rounded-xl text-xs font-bold transition-all cursor-pointer"
-                    title="Lihat & Tulis Komentar"
-                  >
-                    <MessageCircle className="w-4 h-4 text-[#E64A19]" />
-                    <span>Komentar ({detailArticle.comments?.length || 0})</span>
-                  </button>
-
-                  {/* 3. Icon Repost */}
-                  <button
-                    onClick={() => handleRepostArticle(detailArticle.id)}
-                    disabled={repostingArticle}
-                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
-                      articleReposted
-                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-zinc-100 dark:bg-zinc-800/90 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-zinc-800 dark:text-zinc-200 hover:text-emerald-600'
-                    }`}
-                    title="Repost ke Feeds"
-                  >
-                    <Repeat2 className="w-4 h-4" />
-                    <span>Repost{articleRepostCount > 0 ? ` (${articleRepostCount})` : ''}</span>
-                  </button>
-
-                  {/* 4. Bagikan ke Feeds */}
-                  <button
-                    onClick={() => {
-                      if (!studioUser) {
-                        setActiveTab('loginStudio');
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                        return;
-                      }
-                      setShareGentMessage(`Baca kabar baik ini: "${detailArticle.title}"`);
-                      setShowShareGentModal(true);
-                    }}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-[#E64A19] hover:bg-[#d04215] text-white rounded-xl text-xs font-bold transition-all shadow-sm cursor-pointer"
-                    title="Bagikan Artikel ke Feeds"
-                  >
-                    <Send className="w-4 h-4" />
-                    <span>{shareGentSuccess ? 'Dibagikan ke Feeds!' : 'Bagikan ke Feeds'}</span>
-                  </button>
-
-                  {/* 5. Icon Render */}
-                  <button
-                    onClick={() => selectArticleForStory(detailArticle)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-[#CC0000] hover:bg-[#990000] text-white rounded-xl text-xs font-bold transition-all shadow-md cursor-pointer"
-                    title="Render ke Template Desain Story 9:16"
-                  >
-                    <ImageIcon className="w-4 h-4" />
-                    <span>Render Desain</span>
                   </button>
                 </div>
 
@@ -2497,25 +2605,30 @@ export default function App() {
                     {/* Salin Tautan */}
                     <button
                       onClick={() => copyShareLink(detailArticle)}
-                      className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 rounded-lg text-xs font-bold transition cursor-pointer"
-                      title="Salin Tautan Artikel"
+                      className={`w-8 h-8 rounded-full flex items-center justify-center transition shadow-2xs cursor-pointer ${
+                        copySuccess
+                          ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200'
+                      }`}
+                      title={copySuccess ? 'Tersalin!' : 'Salin Tautan Artikel'}
+                      aria-label={copySuccess ? 'Tersalin!' : 'Salin Tautan Artikel'}
                     >
-                      {copySuccess ? 'Tersalin!' : 'Salin Tautan'}
+                      {copySuccess ? <Check className="w-4 h-4" /> : <Link2 className="w-4 h-4" />}
                     </button>
                   </div>
 
                   {/* 4. Icon Simpan Offline */}
                   <button
                     onClick={(e) => toggleBookmark(detailArticle.id, e)}
-                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-all cursor-pointer shadow-2xs ${
                       bookmarkedIds.includes(detailArticle.id)
-                        ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 shadow-2xs'
-                        : 'bg-zinc-100 dark:bg-zinc-800/90 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200 shadow-2xs'
+                        ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300'
+                        : 'bg-zinc-100 dark:bg-zinc-800/90 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
                     }`}
-                    title="Simpan Bacaan Offline"
+                    title={bookmarkedIds.includes(detailArticle.id) ? 'Tersimpan Offline' : 'Simpan Bacaan Offline'}
+                    aria-label={bookmarkedIds.includes(detailArticle.id) ? 'Tersimpan Offline' : 'Simpan Bacaan Offline'}
                   >
                     <Bookmark className={`w-4 h-4 ${bookmarkedIds.includes(detailArticle.id) ? 'fill-current text-amber-600' : ''}`} />
-                    <span>{bookmarkedIds.includes(detailArticle.id) ? 'Tersimpan Offline' : 'Simpan Offline'}</span>
                   </button>
                 </div>
               </div>
@@ -2539,21 +2652,72 @@ export default function App() {
             {/* ==================== 5. KOTA, GNN - ISI ARTIKEL ==================== */}
             {(() => {
               const city = detailArticle.location
-                ? (detailArticle.location.includes(',') ? detailArticle.location.split(',')[0] : detailArticle.location)
+                ? (detailArticle.location.includes(',') ? detailArticle.location.split(',')[0] : detailArticle.location).trim()
                 : 'Jakarta';
+              const rawContent = (detailArticle.content || '').trim();
+              const hasHtml = /<\/?(?:p|div|h[1-6]|br|ul|ol|li|blockquote|strong|em)\b/i.test(rawContent);
+              const hasDateline = /^\s*(?:<[^>]+>\s*)*[A-Z\s.,-]{2,30},\s*GNN\b/i.test(rawContent);
               const prefix = `<strong style="color:#CC0000;font-weight:900">${city}, GNN &ndash;&ndash; </strong>`;
-              // Inject prefix inside first <p> or <h1-h6> so it's inline with the text
-              const html = detailArticle.content
-                ? detailArticle.content.replace(
-                    /(<(?:p|h[1-6])[^>]*>)/,
-                    `$1${prefix}`
-                  )
-                : `<p>${prefix}</p>`;
+
+              const escapeHtmlText = (str: string) =>
+                str
+                  .replace(/&/g, '&amp;')
+                  .replace(/</g, '&lt;')
+                  .replace(/>/g, '&gt;');
+
+              let html = `<p>${prefix}</p>`;
+              if (rawContent) {
+                if (hasHtml) {
+                  if (hasDateline) {
+                    html = rawContent;
+                  } else if (/(<(?:p|h[1-6])[^>]*>)/i.test(rawContent)) {
+                    html = rawContent.replace(/(<(?:p|h[1-6])[^>]*>)/i, `$1${prefix}`);
+                  } else {
+                    html = `<p>${prefix}${rawContent}</p>`;
+                  }
+                } else {
+                  const paragraphs = rawContent
+                    .split(/\n{2,}|\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+                  html = paragraphs
+                    .map((line, idx) =>
+                      idx === 0 && !hasDateline
+                        ? `<p>${prefix}${escapeHtmlText(line)}</p>`
+                        : `<p>${escapeHtmlText(line)}</p>`
+                    )
+                    .join('');
+                }
+              }
+
+              const truncated = isArticleContentTruncated(rawContent);
+
               return (
-                <div
-                  className="prose max-w-none text-zinc-800 dark:text-zinc-200 text-base leading-relaxed pt-2"
-                  dangerouslySetInnerHTML={{ __html: html }}
-                />
+                <div className="space-y-4 pt-2">
+                  <div
+                    className="prose max-w-none text-zinc-800 dark:text-zinc-200 text-base leading-relaxed space-y-4 [&_p]:mb-4 [&_p]:leading-relaxed [&_h2]:text-xl [&_h2]:font-extrabold [&_h2]:mt-6 [&_h3]:text-lg [&_h3]:font-bold [&_h3]:mt-5 [&_blockquote]:border-l-4 [&_blockquote]:border-[#CC0000] [&_blockquote]:pl-4 [&_blockquote]:italic [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
+                    dangerouslySetInnerHTML={{ __html: html }}
+                  />
+                  {loadingFullArticle && truncated && (
+                    <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400 animate-pulse">
+                      Memuat isi berita lengkap...
+                    </p>
+                  )}
+                  {!loadingFullArticle && fullArticleFailed && truncated && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+                      <span>
+                        Baru menampilkan ringkasan karena isi berita lengkap belum dapat dimuat dari server sumber.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFullArticleRetryKey((k) => k + 1)}
+                        className="px-3 py-1.5 rounded-lg bg-[#CC0000] hover:bg-[#990000] text-white font-bold transition cursor-pointer shrink-0"
+                      >
+                        Coba Muat Ulang
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })()}
 

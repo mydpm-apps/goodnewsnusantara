@@ -5,7 +5,10 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const LIVE_ARTICLES_API_URL = 'https://gents.my.id/api/articles.php';
+const GNN_SYNC_ENDPOINTS = [
+  'https://gnn.web.id/api/gnn_sync.php',
+  'https://gents.my.id/api/gnn_sync.php',
+];
 const LIVE_API_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const SUPABASE_URL = 'https://bqzcgwpyjanuvaqivpeo.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_PJY02yK96tsrbpINNdAQoA_w_7CMN8Q';
@@ -21,12 +24,24 @@ const TRENDING_TOPICS = [
   '#PadiAmfibiIPB',
 ];
 
+function mapSyncComment(c, idx = 0) {
+  return {
+    id: String(c?.id || `c-sync-${Date.now()}-${idx}`),
+    user: String(c?.name || c?.user || c?.author || 'Anonim'),
+    text: String(c?.content || c?.text || c?.comment || ''),
+    time: String(c?.time || c?.time_ago || c?.created_at || 'Terkini'),
+  };
+}
+
 function mapApiArticle(row, idx = 0) {
-  const id = String(row.id || `gnn-${Date.now()}-${idx}`);
+  const id = String(row.id || row.slug || `gnn-${Date.now()}-${idx}`);
   const rawImage = typeof row.image === 'string' ? row.image.trim() : '';
-  const image = rawImage.startsWith('http')
+  const coverMatch = rawImage.match(/https?:\/\/(?:gents\.my\.id|gnn\.web\.id)\/api\/cover\.php\?id=([^&\s]+)/i);
+  const image = coverMatch
+    ? `/api/cover?id=${encodeURIComponent(decodeURIComponent(coverMatch[1]))}`
+    : rawImage.startsWith('http')
     ? rawImage
-    : `https://gents.my.id/api/cover.php?id=${encodeURIComponent(id)}`;
+    : `/api/cover?id=${encodeURIComponent(id)}`;
   const rawTags = Array.isArray(row.tags)
     ? row.tags
     : typeof row.tags === 'string' && row.tags.trim()
@@ -54,34 +69,71 @@ function mapApiArticle(row, idx = 0) {
     keywords: rawTags,
     imageCredit: row.image_credit || row.imageCredit || '',
     likes: Number(row.likes || 0),
-    views: Number(row.views || 0),
-    comments: Array.isArray(row.comments) ? row.comments : [],
+    views: Number(row.views || row.reads || 0),
+    comments: Array.isArray(row.comments) ? row.comments.map((c, i) => mapSyncComment(c, i)) : [],
     status: row.status || 'publish',
   };
 }
 
 async function fetchLiveApiArticles(query = {}) {
-  try {
+  const search = new URLSearchParams();
+  if (query.slug) {
+    search.set('action', 'article');
+    search.set('slug', String(query.slug));
+  } else if (query.id) {
+    search.set('action', 'article');
+    search.set('id', String(query.id));
+  } else {
+    search.set('action', 'articles');
+    search.set('limit', String(query.limit || 20));
+    search.set('offset', String(query.offset || 0));
+    search.set('category', String(query.category && String(query.category).toUpperCase() !== 'SEMUA' ? query.category : ''));
+  }
+
+  for (const baseUrl of GNN_SYNC_ENDPOINTS) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
-    const url = query.id
-      ? `${LIVE_ARTICLES_API_URL}?id=${encodeURIComponent(String(query.id))}`
-      : `${LIVE_ARTICLES_API_URL}?limit=${encodeURIComponent(String(query.limit || 50))}`;
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': LIVE_API_USER_AGENT,
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return [];
-    const payload = await res.json();
-    const rows = Array.isArray(payload?.data) ? payload.data : payload?.data ? [payload.data] : [];
-    return rows.map((row, idx) => mapApiArticle(row, idx));
-  } catch {
-    return [];
+    try {
+      const res = await fetch(`${baseUrl}?${search.toString()}`, {
+        headers: {
+          'User-Agent': LIVE_API_USER_AGENT,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) continue;
+      const payload = await res.json();
+      if (query.id || query.slug) {
+        const row = Array.isArray(payload?.data)
+          ? payload.data[0]
+          : payload?.article || payload?.data || payload;
+        if (!row || (!row.id && !row.slug && !row.title)) continue;
+        const mergedComments = Array.isArray(payload?.comments)
+          ? payload.comments
+          : Array.isArray(row?.comments)
+          ? row.comments
+          : [];
+        return [mapApiArticle({ ...row, comments: mergedComments }, 0)];
+      }
+      const rows = Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.articles)
+        ? payload.articles
+        : Array.isArray(payload)
+        ? payload
+        : [];
+      if (rows.length > 0) {
+        return rows.map((row, idx) => mapApiArticle(row, idx));
+      }
+    } catch {
+      // Coba endpoint berikutnya
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return [];
 }
 
 function readLocalArticles() {
